@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: write
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -18,30 +19,49 @@ jobs:
         id: init
         run: |
           sudo -E apt-get -y update
-          sudo -E apt-get -y install gcc make gettext bison flex bc zlib1g-dev libncurses5-dev lzma git
+          sudo -E apt-get -y install gcc make gettext bison flex bc zlib1g-dev libncurses5-dev lzma git cpio
           sudo mkdir -p /builder
           sudo chown -R runner.runner /builder
           echo "status=success" >> ${GITHUB_OUTPUT}
+
+      - name: Prepare initramfs
+        id: initramfs
+        if: ${{ steps.init.outputs.status }} == 'success' && !cancelled()
+        run: |
+          # Копируем initramfs из репозитория в рабочую директорию
+          cp -r ${GITHUB_WORKSPACE}/initramfs_build /builder/initramfs_build
+          echo "initramfs_path=/builder/initramfs_build" >> ${GITHUB_OUTPUT}
+          echo "status=success" >> ${GITHUB_OUTPUT}
+
       - name: make build
         id: build
         working-directory: /builder
-        if: ${{ steps.init.outputs.status }} == 'success' && !cancelled()
+        if: ${{ steps.initramfs.outputs.status }} == 'success' && !cancelled()
         run: |
           git clone --depth=1 https://github.com/jasonFreeLab/HiSTBLinuxV100R005C00SPC060 mv310
           cp ${GITHUB_WORKSPACE}/config_files/hi3798mv310_defconfig mv310/source/kernel/linux-4.4.y/arch/arm/configs/hi3798mv310_defconfig
+          
+          # Встраиваем initramfs в ядро
+          cd mv310/source/kernel/linux-4.4.y
+          echo 'CONFIG_BLK_DEV_INITRD=y' >> arch/arm/configs/hi3798mv310_defconfig
+          echo 'CONFIG_INITRAMFS_SOURCE="/builder/initramfs_build"' >> arch/arm/configs/hi3798mv310_defconfig
+          echo 'CONFIG_RD_GZIP=y' >> arch/arm/configs/hi3798mv310_defconfig
+          echo 'CONFIG_RD_BZIP2=y' >> arch/arm/configs/hi3798mv310_defconfig
+          echo 'CONFIG_RD_LZMA=y' >> arch/arm/configs/hi3798mv310_defconfig
+          echo 'CONFIG_RD_XZ=y' >> arch/arm/configs/hi3798mv310_defconfig
+          echo 'CONFIG_RD_LZO=y' >> arch/arm/configs/hi3798mv310_defconfig
+          echo 'CONFIG_RD_LZ4=y' >> arch/arm/configs/hi3798mv310_defconfig
+          cd /builder
+          
           cd mv310
-          #cp configs/hi3798mv310/hi3798mv31dmg_hi3798mv310_cfg.mak ./cfg.mak
           cp ${GITHUB_WORKSPACE}/config_files/hi3798mv31dmg_hi3798mv310_cfg.mak ./cfg.mak
           sed -i "s/'CFG_HI_TOOL_MSP_DEBUG_SUPPORT=y'/'# CFG_HI_TOOL_MSP_DEBUG_SUPPORT is not set'/" ./cfg.mak
-          #sed -i "s/'default y'/'default n'/" scripts/kconfig/Kconfig.venc
           cp -f ${GITHUB_WORKSPACE}/config_files/mv310Makefile source/msp/drv/Makefile
           source ./env.sh
-          #make hiboot
-          #ls -R /builder/mv310/out
-          make linux -j4 2>&1  | tee -a buildlog.txt
-          #ls -R /builder/mv310/out
-          #cp /builder/mv310/out/hi3798mv310/hi3798mv31dmg/image/emmc_image/fastboot.bin /builder/fastboot_hi3798mv31dmg.bin
+          make linux -j4 2>&1 | tee -a buildlog.txt
+          
           cp /builder/mv310/out/hi3798mv310/hi3798mv31dmg/image/emmc_image/hi_kernel.bin /builder/hi_kernel_060.bin
+          
           mkdir /builder/kmod
           cd /builder/mv310/out/hi3798mv310/hi3798mv31dmg/obj/source/kernel/linux-4.4.y
           cp modules.order 123.txt
@@ -50,6 +70,7 @@ jobs:
           cp --parents $(cat 123.txt) /builder/kmod/
           tar -zcvf /builder/hi3798mv310_kmod_060.tar.gz /builder/kmod/*
           echo "status=success" >> ${GITHUB_OUTPUT}
+
       - name: Upload Kernel to Release
         id: tar
         uses: ncipollo/release-action@main
@@ -60,4 +81,6 @@ jobs:
           allowUpdates: true
           token: ${{ secrets.GITHUB_TOKEN }}
           body: |
-            - 海思3798Mv310内核，32位。
+            - Ядро Hi3798MV310 с встроенным initramfs (минимальная Linux-система).
+            - 32-bit ARM, Linux 4.4.35.
+            - Автоматический запуск сети и SSH.
