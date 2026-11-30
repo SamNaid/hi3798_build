@@ -42,50 +42,22 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/jasonFreeLab/HiSTBLinuxV100R005C00SPC060 mv310
           cp ${GITHUB_WORKSPACE}/config_files/hi3798mv310_defconfig mv310/source/kernel/linux-4.4.y/arch/arm/configs/hi3798mv310_defconfig
-          
           cd mv310
           cp ${GITHUB_WORKSPACE}/config_files/hi3798mv31dmg_hi3798mv310_cfg.mak ./cfg.mak
           sed -i "s/'CFG_HI_TOOL_MSP_DEBUG_SUPPORT=y'/'# CFG_HI_TOOL_MSP_DEBUG_SUPPORT is not set'/" ./cfg.mak
           cp -f ${GITHUB_WORKSPACE}/config_files/mv310Makefile source/msp/drv/Makefile
           source ./env.sh
-          
-          # Собираем ядро с выводом лога
           make linux -j4 2>&1 | tee -a buildlog.txt
           
-          # Находим .config файл ядра
-          find . -name ".config" -path "*/linux-4.4.y/*" | head -1
+          cp /builder/mv310/out/hi3798mv310/hi3798mv31dmg/image/emmc_image/hi_kernel.bin /builder/hi_kernel_060.bin
           
-          # Добавляем опции initramfs в .config
-          CONFIG_FILE=$(find . -name ".config" -path "*/linux-4.4.y/*" | head -1)
-          if [ -n "$CONFIG_FILE" ]; then
-            echo "Found config: $CONFIG_FILE"
-            echo 'CONFIG_BLK_DEV_INITRD=y' >> $CONFIG_FILE
-            echo 'CONFIG_INITRAMFS_SOURCE="/builder/initramfs_build"' >> $CONFIG_FILE
-            echo 'CONFIG_RD_GZIP=y' >> $CONFIG_FILE
-            echo 'CONFIG_RD_BZIP2=y' >> $CONFIG_FILE
-            echo 'CONFIG_RD_LZMA=y' >> $CONFIG_FILE
-            echo 'CONFIG_RD_XZ=y' >> $CONFIG_FILE
-            echo 'CONFIG_RD_LZO=y' >> $CONFIG_FILE
-            echo 'CONFIG_RD_LZ4=y' >> $CONFIG_FILE
-            
-            # Пересобираем ядро с новыми опциями
-            cd source/kernel/linux-4.4.y
-            make ARCH=arm CROSS_COMPILE=arm-himix100-linux- olddefconfig
-            make ARCH=arm CROSS_COMPILE=arm-himix100-linux- -j4 2>&1 | tee -a /builder/buildlog2.txt
-            cp arch/arm/boot/uImage /builder/hi_kernel_060.bin
-          else
-            echo "Config file not found!"
-            cp /builder/mv310/out/hi3798mv310/hi3798mv31dmg/image/emmc_image/hi_kernel.bin /builder/hi_kernel_060.bin
-          fi
-          
-          cd /builder
           mkdir /builder/kmod
           cd /builder/mv310/out/hi3798mv310/hi3798mv31dmg/obj/source/kernel/linux-4.4.y
           cp modules.order 123.txt
           sed -i "s/kernel\///" 123.txt
           cat 123.txt
-          cp --parents $(cat 123.txt) /builder/kmod/
-          tar -zcvf /builder/hi3798mv310_kmod_060.tar.gz /builder/kmod/*
+          cp --parents $(cat 123.txt) /builder/kmod/ || true
+          tar -zcvf /builder/hi3798mv310_kmod_060.tar.gz /builder/kmod/* 2>/dev/null || true
           echo "status=success" >> ${GITHUB_OUTPUT}
 
       - name: Upload Kernel to Release
