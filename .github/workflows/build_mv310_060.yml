@@ -47,16 +47,39 @@ jobs:
           sed -i "s/'CFG_HI_TOOL_MSP_DEBUG_SUPPORT=y'/'# CFG_HI_TOOL_MSP_DEBUG_SUPPORT is not set'/" ./cfg.mak
           cp -f ${GITHUB_WORKSPACE}/config_files/mv310Makefile source/msp/drv/Makefile
           source ./env.sh
-          make linux -j4 2>&1 | tee -a buildlog.txt
           
-          cp /builder/mv310/out/hi3798mv310/hi3798mv31dmg/image/emmc_image/hi_kernel.bin /builder/hi_kernel_060.bin
+          # Первый запуск сборки (создаст .config)
+          make linux -j4 2>&1 | tee -a buildlog.txt || true
           
-          mkdir /builder/kmod
+          # Модифицируем .config используя scripts/config (без интерактивных вопросов)
+          cd source/kernel/linux-4.4.y
+          scripts/config --enable CONFIG_BLK_DEV_INITRD
+          scripts/config --set-str CONFIG_INITRAMFS_SOURCE "/builder/initramfs_build"
+          scripts/config --enable CONFIG_RD_GZIP
+          scripts/config --enable CONFIG_RD_BZIP2
+          scripts/config --enable CONFIG_RD_LZMA
+          scripts/config --enable CONFIG_RD_XZ
+          scripts/config --enable CONFIG_RD_LZO
+          scripts/config --enable CONFIG_RD_LZ4
+          
+          # Проверяем изменения
+          grep CONFIG_BLK_DEV_INITRD .config
+          grep CONFIG_INITRAMFS_SOURCE .config
+          
+          # Пересобираем ядро с новыми опциями
+          make ARCH=arm CROSS_COMPILE=arm-himix100-linux- -j4 2>&1 | tee -a /builder/buildlog2.txt
+          
+          # Копируем результат
+          cp arch/arm/boot/uImage /builder/hi_kernel_060.bin
+          ls -lh /builder/hi_kernel_060.bin
+          
+          cd /builder
+          mkdir -p /builder/kmod
           cd /builder/mv310/out/hi3798mv310/hi3798mv31dmg/obj/source/kernel/linux-4.4.y
-          cp modules.order 123.txt
-          sed -i "s/kernel\///" 123.txt
-          cat 123.txt
-          cp --parents $(cat 123.txt) /builder/kmod/ || true
+          cp modules.order 123.txt 2>/dev/null || true
+          sed -i "s/kernel\///" 123.txt 2>/dev/null || true
+          cat 123.txt 2>/dev/null || true
+          cp --parents $(cat 123.txt 2>/dev/null) /builder/kmod/ 2>/dev/null || true
           tar -zcvf /builder/hi3798mv310_kmod_060.tar.gz /builder/kmod/* 2>/dev/null || true
           echo "status=success" >> ${GITHUB_OUTPUT}
 
