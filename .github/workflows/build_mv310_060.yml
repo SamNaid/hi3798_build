@@ -32,7 +32,15 @@ jobs:
           cp -r ${GITHUB_WORKSPACE}/initramfs_build /builder/initramfs_build
           echo "initramfs_path=/builder/initramfs_build" >> ${GITHUB_OUTPUT}
           echo "status=success" >> ${GITHUB_OUTPUT}
-
+          
+      - name: Fix initramfs permissions
+        if: ${{ steps.initramfs.outputs.status }} == 'success' && !cancelled()
+        run: |
+          chmod -R 755 /builder/initramfs_build/bin
+          chmod 755 /builder/initramfs_build/init
+          chmod 755 /builder/initramfs_build/etc/init.d/rcS
+          ls -la /builder/initramfs_build/init /builder/initramfs_build/bin/busybox
+          
       - name: make build
         id: build
         working-directory: /builder
