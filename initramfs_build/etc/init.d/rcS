@@ -1,0 +1,8 @@
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+echo "=== Linux loaded ==="
+sleep 3
+ifconfig eth0 10.104.10.50 netmask 255.255.255.0 up
+echo "Network ready. Login: root / root"
