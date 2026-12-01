@@ -1,97 +1,66 @@
-name: make mv310 060
+set -euo pipefail
 
-on:
-  repository_dispatch:
-  workflow_dispatch:
+# Пути исходников и объектной сборки
+KERNEL_SRC="$PWD/source/kernel/linux-4.4.y"
+KERNEL_OUT="$PWD/out/hi3798mv310/hi3798mv31dmg/obj/source/kernel/linux-4.4.y"
 
-permissions:
-  contents: write
+# Первичная сборка SDK: создаёт конфигурацию ядра
+make linux -j4 2>&1 | tee /builder/buildlog_base.txt
 
-jobs:
-  build:
-    runs-on: ubuntu-22.04
+# Проверяем, что конфигурация действительно создана
+test -s "$KERNEL_OUT/.config"
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        
-      - name: Initialization environment
-        id: init
-        run: |
-          sudo -E apt-get -y update
-          sudo -E apt-get -y install gcc make gettext bison flex bc zlib1g-dev libncurses5-dev lzma git cpio
-          sudo mkdir -p /builder
-          sudo chown -R runner.runner /builder
-          echo "status=success" >> ${GITHUB_OUTPUT}
+# Ищем настоящий кросс-компилятор HiSilicon
+GCC_PATH="$(command -v arm-himix100-linux-gcc || true)"
 
-      - name: Prepare initramfs
-        id: initramfs
-        if: ${{ steps.init.outputs.status }} == 'success' && !cancelled()
-        run: |
-          cp -r ${GITHUB_WORKSPACE}/initramfs_build /builder/initramfs_build
-          chmod -R 755 /builder/initramfs_build
-          chmod 755 /builder/initramfs_build/init
-          chmod 755 /builder/initramfs_build/bin/busybox
-          ls -la /builder/initramfs_build/init /builder/initramfs_build/bin/busybox
-          echo "status=success" >> ${GITHUB_OUTPUT}
+if [ -z "$GCC_PATH" ]; then
+    GCC_PATH="$(find /opt /usr/local /builder/mv310 \
+      -type f -name arm-himix100-linux-gcc \
+      -print -quit 2>/dev/null || true)"
+fi
 
-      - name: make build
-        id: build
-        working-directory: /builder
-        if: ${{ steps.initramfs.outputs.status }} == 'success' && !cancelled()
-        run: |
-          git clone --depth=1 https://github.com/jasonFreeLab/HiSTBLinuxV100R005C00SPC060 mv310
-          cp ${GITHUB_WORKSPACE}/config_files/hi3798mv310_defconfig mv310/source/kernel/linux-4.4.y/arch/arm/configs/hi3798mv310_defconfig
-          cd mv310
-          cp ${GITHUB_WORKSPACE}/config_files/hi3798mv31dmg_hi3798mv310_cfg.mak ./cfg.mak
-          sed -i "s/'CFG_HI_TOOL_MSP_DEBUG_SUPPORT=y'/'# CFG_HI_TOOL_MSP_DEBUG_SUPPORT is not set'/" ./cfg.mak
-          cp -f ${GITHUB_WORKSPACE}/config_files/mv310Makefile source/msp/drv/Makefile
-          source ./env.sh
-          
-          # Первый запуск сборки (создаст .config)
-          make linux -j4 2>&1 | tee -a buildlog.txt || true
-          
-          # Модифицируем .config используя scripts/config (без интерактивных вопросов)
-          cd source/kernel/linux-4.4.y
-          scripts/config --enable CONFIG_BLK_DEV_INITRD
-          scripts/config --set-str CONFIG_INITRAMFS_SOURCE "/builder/initramfs_build"
-          scripts/config --enable CONFIG_RD_GZIP
-          scripts/config --enable CONFIG_RD_BZIP2
-          scripts/config --enable CONFIG_RD_LZMA
-          scripts/config --enable CONFIG_RD_XZ
-          scripts/config --enable CONFIG_RD_LZO
-          scripts/config --enable CONFIG_RD_LZ4
-          
-          # Проверяем изменения
-          grep CONFIG_BLK_DEV_INITRD .config
-          grep CONFIG_INITRAMFS_SOURCE .config
-          
-          # Пересобираем ядро с новыми опциями
-          make ARCH=arm CROSS_COMPILE=arm-himix100-linux- -j4 2>&1 | tee -a /builder/buildlog2.txt
-          
-          # Копируем результат
-          cp arch/arm/boot/uImage /builder/hi_kernel_060.bin
-          ls -lh /builder/hi_kernel_060.bin
-          
-          cd /builder
-          mkdir -p /builder/kmod
-          cd /builder/mv310/out/hi3798mv310/hi3798mv31dmg/obj/source/kernel/linux-4.4.y
-          cp modules.order 123.txt 2>/dev/null || true
-          sed -i "s/kernel\///" 123.txt 2>/dev/null || true
-          cat 123.txt 2>/dev/null || true
-          cp --parents $(cat 123.txt 2>/dev/null) /builder/kmod/ 2>/dev/null || true
-          tar -zcvf /builder/hi3798mv310_kmod_060.tar.gz /builder/kmod/* 2>/dev/null || true
-          echo "status=success" >> ${GITHUB_OUTPUT}
+if [ -z "$GCC_PATH" ]; then
+    echo "ERROR: arm-himix100-linux-gcc not found"
+    exit 1
+fi
 
-      - name: Upload Kernel to Release
-        id: tar
-        uses: ncipollo/release-action@main
-        if: ${{ steps.build.outputs.status }} == 'success' && !cancelled()
-        with:
-          tag: mv310_kernel
-          artifacts: /builder/hi_kernel_060.bin,/builder/hi3798mv310_kmod_060.tar.gz
-          allowUpdates: true
-          token: ${{ secrets.GITHUB_TOKEN }}
-          body: |
-            - Ядро Hi3798MV310 с встроенным initramfs.
-            - 32-bit ARM, Linux 4.4.35.
+export PATH="$(dirname "$GCC_PATH"):$PATH"
+
+# Проверяем компилятор
+arm-himix100-linux-gcc --version
+
+# Проверяем initramfs
+test -x /builder/initramfs_build/init
+
+# Настраиваем встроенный initramfs
+"$KERNEL_SRC/scripts/config" --file "$KERNEL_OUT/.config" \
+  --enable CONFIG_BLK_DEV_INITRD
+
+"$KERNEL_SRC/scripts/config" --file "$KERNEL_OUT/.config" \
+  --set-str CONFIG_INITRAMFS_SOURCE "/builder/initramfs_build"
+
+"$KERNEL_SRC/scripts/config" --file "$KERNEL_OUT/.config" \
+  --enable CONFIG_RD_GZIP
+
+# Проверяем параметры конфигурации
+grep -E 'CONFIG_BLK_DEV_INITRD=|CONFIG_INITRAMFS_SOURCE=|CONFIG_RD_GZIP=' \
+  "$KERNEL_OUT/.config"
+
+# Применяем конфигурацию в том же каталоге, где SDK собирал ядро
+make -C "$KERNEL_SRC" O="$KERNEL_OUT" \
+  ARCH=arm CROSS_COMPILE=arm-himix100-linux- olddefconfig
+
+# Пересобираем ядро
+make -C "$KERNEL_SRC" O="$KERNEL_OUT" \
+  ARCH=arm CROSS_COMPILE=arm-himix100-linux- \
+  -j4 uImage 2>&1 | tee /builder/buildlog_initramfs.txt
+
+# Проверяем результат
+test -s "$KERNEL_OUT/arch/arm/boot/uImage"
+
+cp "$KERNEL_OUT/arch/arm/boot/uImage" \
+  /builder/hi_kernel_060.bin
+
+ls -lh /builder/hi_kernel_060.bin
+
+echo "INITRAMFS KERNEL BUILD SUCCESS"
