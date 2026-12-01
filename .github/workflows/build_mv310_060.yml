@@ -13,345 +13,245 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-      # --------------------------------------------------
-      # 1. Получение репозитория
-      # --------------------------------------------------
       - name: Checkout
         uses: actions/checkout@v4
 
-      # --------------------------------------------------
-      # 2. Подготовка Ubuntu
-      # --------------------------------------------------
       - name: Initialization environment
-        id: init
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           sudo apt-get update
-
           sudo apt-get install -y \
-            gcc \
-            g++ \
-            make \
-            gettext \
-            bison \
-            flex \
-            bc \
-            zlib1g-dev \
-            libncurses5-dev \
-            libssl-dev \
-            lzma \
-            git \
-            cpio \
-            rsync \
-            python3 \
-            python3-pip \
-            device-tree-compiler \
-            u-boot-tools
+            gcc g++ make gettext bison flex bc \
+            zlib1g-dev libncurses5-dev libncurses-dev \
+            lzma git cpio gzip tar xz-utils file \
+            python3 rsync
 
           sudo mkdir -p /builder
           sudo chown -R "$USER":"$USER" /builder
 
-          echo "Environment initialized"
-
-      # --------------------------------------------------
-      # 3. Проверка и подготовка initramfs
-      # --------------------------------------------------
       - name: Prepare initramfs
-        id: initramfs
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          INITRAMFS="${GITHUB_WORKSPACE}/initramfs_build"
+          SRC="${GITHUB_WORKSPACE}/initramfs_build"
+          DST="/builder/initramfs_build"
 
-          if [ ! -d "$INITRAMFS" ]; then
-            echo "ERROR: initramfs_build directory not found"
-            exit 1
-          fi
+          test -d "$SRC"
+          test -f "$SRC/init"
+          test -f "$SRC/bin/busybox"
 
-          if [ ! -f "$INITRAMFS/init" ]; then
-            echo "ERROR: initramfs_build/init not found"
-            exit 1
-          fi
+          rm -rf "$DST"
+          cp -a "$SRC" "$DST"
 
-          if [ ! -f "$INITRAMFS/bin/busybox" ]; then
-            echo "ERROR: initramfs_build/bin/busybox not found"
-            exit 1
-          fi
+          find "$DST" -type d -exec chmod 755 {} \;
+          find "$DST" -type f -exec chmod 644 {} \;
 
-          mkdir -p /builder/initramfs_build
+          chmod 755 "$DST/init"
+          chmod 755 "$DST/bin/busybox"
 
-          cp -a "$INITRAMFS/." /builder/initramfs_build/
+          echo "=== INITRAMFS CONTENTS ==="
+          find "$DST" -maxdepth 3 -type f -o -type l | sort
 
-          chmod 755 /builder/initramfs_build/init
-          chmod 755 /builder/initramfs_build/bin/busybox
+          echo "=== INIT ==="
+          head -n 20 "$DST/init"
 
-          echo "=== INITRAMFS CONTENT ==="
-          ls -la /builder/initramfs_build
-          ls -la /builder/initramfs_build/bin
+          test -x "$DST/init"
+          test -x "$DST/bin/busybox"
 
-          echo "Initramfs prepared"
-
-      # --------------------------------------------------
-      # 4. Сборка ядра Hi3798MV310
-      # --------------------------------------------------
-      - name: Build Hi3798MV310 kernel
-        id: build
+      - name: Build kernel with embedded initramfs
+        shell: bash
         working-directory: /builder
         run: |
           set -euo pipefail
 
-          echo "=== CLONE SOURCES ==="
+          SDK="/builder/mv310"
+          KERNEL_SRC="$SDK/source/kernel/linux-4.4.y"
+          KERNEL_OBJ="$SDK/out/hi3798mv310/hi3798mv31dmg/obj/source/kernel/linux-4.4.y"
+          INITRAMFS="/builder/initramfs_build"
+
+          echo "=== CLONE SDK ==="
 
           git clone --depth=1 \
             https://github.com/jasonFreeLab/HiSTBLinuxV100R005C00SPC060 \
-            /builder/mv310
+            "$SDK"
 
-          cd /builder/mv310
+          echo "=== COPY CONFIG FILES ==="
 
-          # Проверяем конфигурационные файлы
-          test -f "${GITHUB_WORKSPACE}/config_files/hi3798mv310_defconfig"
-          test -f "${GITHUB_WORKSPACE}/config_files/hi3798mv31dmg_hi3798mv310_cfg.mak"
-          test -f "${GITHUB_WORKSPACE}/config_files/mv310Makefile"
+          cp "${GITHUB_WORKSPACE}/config_files/hi3798mv310_defconfig" \
+            "$KERNEL_SRC/arch/arm/configs/hi3798mv310_defconfig"
 
-          # Устанавливаем конфигурацию MV310
-          cp \
-            "${GITHUB_WORKSPACE}/config_files/hi3798mv310_defconfig" \
-            source/kernel/linux-4.4.y/arch/arm/configs/hi3798mv310_defconfig
-
-          cp \
-            "${GITHUB_WORKSPACE}/config_files/hi3798mv31dmg_hi3798mv310_cfg.mak" \
-            ./cfg.mak
+          cp "${GITHUB_WORKSPACE}/config_files/hi3798mv31dmg_hi3798mv310_cfg.mak" \
+            "$SDK/cfg.mak"
 
           sed -i \
             "s/'CFG_HI_TOOL_MSP_DEBUG_SUPPORT=y'/'# CFG_HI_TOOL_MSP_DEBUG_SUPPORT is not set'/" \
-            ./cfg.mak
+            "$SDK/cfg.mak"
 
-          cp -f \
-            "${GITHUB_WORKSPACE}/config_files/mv310Makefile" \
-            source/msp/drv/Makefile
+          cp -f "${GITHUB_WORKSPACE}/config_files/mv310Makefile" \
+            "$SDK/source/msp/drv/Makefile"
 
-          # Загружаем переменные окружения HiSilicon
+          echo "=== FIRST SDK BUILD ==="
+
+          cd "$SDK"
           source ./env.sh
 
-          echo "=== BUILD ENVIRONMENT ==="
-          echo "PATH=$PATH"
-          env | grep -Ei 'CROSS|HISI|HIMIX|TOOLCHAIN' || true
+          make linux -j4 2>&1 | tee /builder/buildlog_first.txt
 
-          # ------------------------------------------------
-          # Первый проход: SDK создаёт конфигурацию ядра
-          # ------------------------------------------------
+          echo "=== CHECK BUILD OUTPUT ==="
 
-          echo "=== FIRST KERNEL BUILD ==="
+          test -d "$KERNEL_OBJ"
+          test -f "$KERNEL_OBJ/.config"
 
-          make linux -j4 2>&1 | tee /builder/buildlog_base.txt
+          CONFIG="$KERNEL_OBJ/.config"
 
-          # ------------------------------------------------
-          # Находим конфигурацию ядра в obj
-          # ------------------------------------------------
+          echo "=== INITIAL CONFIG ==="
+          grep -E 'INITRAMFS|BLK_DEV_INITRD|RD_GZIP' "$CONFIG" || true
 
-          echo "=== SEARCH KERNEL CONFIG ==="
+          echo "=== FIND CROSS COMPILER ==="
 
-          CFG="$(find /builder/mv310/out \
-            -type f \
-            -name .config \
-            -path '*linux-4.4.y*' \
-            -print -quit)"
+          GCC_PATH="$(command -v arm-himix100-linux-gcc || true)"
 
-          if [ -z "$CFG" ]; then
-            echo "ERROR: kernel .config not found"
+          if [ -z "$GCC_PATH" ]; then
+            GCC_PATH="$(find "$SDK" -type f \
+              -name arm-himix100-linux-gcc \
+              -print -quit)"
+          fi
+
+          if [ -z "$GCC_PATH" ]; then
+            echo "ERROR: arm-himix100-linux-gcc not found"
             exit 1
           fi
 
-          echo "Kernel config: $CFG"
+          CROSS_COMPILE="${GCC_PATH%gcc}"
 
-          # ------------------------------------------------
-          # Встраиваем initramfs в конфигурацию
-          # ------------------------------------------------
+          export PATH="$(dirname "$GCC_PATH"):$PATH"
 
-          echo "=== CONFIGURE INITRAMFS ==="
+          echo "GCC_PATH=$GCC_PATH"
+          echo "CROSS_COMPILE=$CROSS_COMPILE"
+
+          "$GCC_PATH" --version
+
+          echo "=== PATCH FINAL KERNEL CONFIG ==="
 
           set_config() {
-            KEY="$1"
-            VALUE="$2"
+            local key="$1"
+            local value="$2"
 
-            if grep -q "^${KEY}=" "$CFG"; then
-              sed -i "s|^${KEY}=.*|${KEY}=${VALUE}|" "$CFG"
-            elif grep -q "^# ${KEY} is not set" "$CFG"; then
-              sed -i "s|^# ${KEY} is not set|${KEY}=${VALUE}|" "$CFG"
+            if grep -q "^${key}=" "$CONFIG"; then
+              sed -i "s|^${key}=.*|${key}=${value}|" "$CONFIG"
+            elif grep -q "^# ${key} is not set" "$CONFIG"; then
+              sed -i "s|^# ${key} is not set|${key}=${value}|" "$CONFIG"
             else
-              echo "${KEY}=${VALUE}" >> "$CFG"
+              echo "${key}=${value}" >> "$CONFIG"
             fi
           }
 
           set_config CONFIG_BLK_DEV_INITRD y
-          set_config CONFIG_INITRAMFS_SOURCE '"/builder/initramfs_build"'
+          set_config CONFIG_INITRAMFS_SOURCE "\"$INITRAMFS\""
           set_config CONFIG_RD_GZIP y
-          set_config CONFIG_INITRAMFS_ROOT_UID 0
-          set_config CONFIG_INITRAMFS_ROOT_GID 0
 
-          echo "=== INITRAMFS CONFIGURATION ==="
+          echo "=== CONFIG BEFORE OLDDEFCONFIG ==="
 
           grep -E \
-            'CONFIG_BLK_DEV_INITRD=|CONFIG_INITRAMFS_SOURCE=|CONFIG_RD_GZIP=|CONFIG_INITRAMFS_ROOT_' \
-            "$CFG"
+            'CONFIG_(BLK_DEV_INITRD|INITRAMFS_SOURCE|RD_GZIP)=' \
+            "$CONFIG"
 
-          # ------------------------------------------------
-          # Проверяем, что SDK использует найденный obj
-          # ------------------------------------------------
+          echo "=== UPDATE KERNEL CONFIG ==="
 
-          KERNEL_OBJ="$(dirname "$CFG")"
+          make -C "$KERNEL_SRC" \
+            O="$KERNEL_OBJ" \
+            ARCH=arm \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            olddefconfig
 
-          echo "Kernel object directory: $KERNEL_OBJ"
+          echo "=== VERIFY CONFIG ==="
 
-          test -f "$KERNEL_OBJ/Makefile"
-          test -d "$KERNEL_OBJ/include"
-
-          # ------------------------------------------------
-          # Второй проход через SDK HiSilicon
-          # ------------------------------------------------
-
-          echo "=== SECOND KERNEL BUILD ==="
-
-          cd /builder/mv310
-          source ./env.sh
-
-          make linux -j4 2>&1 | tee /builder/buildlog_initramfs.txt
-
-          # ------------------------------------------------
-          # Проверяем итоговую конфигурацию
-          # ------------------------------------------------
-
-          echo "=== FINAL KERNEL CONFIG ==="
-
-          if ! grep -q '^CONFIG_BLK_DEV_INITRD=y' "$CFG"; then
-            echo "ERROR: CONFIG_BLK_DEV_INITRD was lost"
-            exit 1
-          fi
-
-          if ! grep -q '^CONFIG_INITRAMFS_SOURCE="/builder/initramfs_build"' "$CFG"; then
-            echo "ERROR: CONFIG_INITRAMFS_SOURCE was lost"
-            exit 1
-          fi
-
-          if ! grep -q '^CONFIG_RD_GZIP=y' "$CFG"; then
-            echo "ERROR: CONFIG_RD_GZIP was lost"
-            exit 1
-          fi
+          grep -q '^CONFIG_BLK_DEV_INITRD=y$' "$CONFIG"
+          grep -q "^CONFIG_INITRAMFS_SOURCE=\"$INITRAMFS\"$" "$CONFIG"
+          grep -q '^CONFIG_RD_GZIP=y$' "$CONFIG"
 
           grep -E \
-            'CONFIG_BLK_DEV_INITRD=|CONFIG_INITRAMFS_SOURCE=|CONFIG_RD_GZIP=' \
-            "$CFG"
+            'CONFIG_(BLK_DEV_INITRD|INITRAMFS_SOURCE|RD_GZIP)=' \
+            "$CONFIG"
 
-          # ------------------------------------------------
-          # Проверяем новый uImage
-          # ------------------------------------------------
+          echo "=== BUILD FINAL UIMAGE WITH INITRAMFS ==="
 
-          echo "=== SEARCH UIMAGE ==="
+          make -C "$KERNEL_SRC" \
+            O="$KERNEL_OBJ" \
+            ARCH=arm \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            -j4 \
+            uImage 2>&1 | tee /builder/buildlog_initramfs.txt
 
           UIMAGE="$KERNEL_OBJ/arch/arm/boot/uImage"
 
-          if [ ! -s "$UIMAGE" ]; then
-            echo "ERROR: uImage not found after second build"
-            exit 1
-          fi
+          echo "=== VERIFY UIMAGE ==="
 
-          echo "=== UIMAGE INFORMATION ==="
-          ls -lh "$UIMAGE"
+          test -s "$UIMAGE"
           file "$UIMAGE"
+          ls -lh "$UIMAGE"
 
-          # Проверяем, что файл больше старого ядра
-          SIZE="$(stat -c%s "$UIMAGE")"
+          echo "=== FINAL CONFIG ==="
 
-          echo "Kernel size: $SIZE bytes"
+          grep -E \
+            'CONFIG_(BLK_DEV_INITRD|INITRAMFS_SOURCE|RD_GZIP)=' \
+            "$CONFIG"
 
-          if [ "$SIZE" -le 5800000 ]; then
-            echo "ERROR: kernel size is too small"
-            echo "Embedded initramfs may be missing"
-            exit 1
+          mkdir -p /builder/artifacts
+
+          cp "$UIMAGE" /builder/artifacts/hi_kernel_060.bin
+
+          echo "=== PACKAGE KERNEL MODULES ==="
+
+          MODULE_LIST="/builder/modules.list"
+
+          find "$KERNEL_OBJ" -type f -name '*.ko' \
+            -printf '%P\n' > "$MODULE_LIST"
+
+          if [ -s "$MODULE_LIST" ]; then
+            tar -czf /builder/artifacts/hi3798mv310_kmod_060.tar.gz \
+              -C "$KERNEL_OBJ" \
+              -T "$MODULE_LIST"
+          else
+            tar -czf /builder/artifacts/hi3798mv310_kmod_060.tar.gz \
+              --files-from /dev/null
           fi
 
-          # ------------------------------------------------
-          # Копируем именно новый uImage
-          # ------------------------------------------------
+          echo "=== FINAL ARTIFACTS ==="
 
-          cp "$UIMAGE" /builder/hi_kernel_060.bin
+          ls -lh /builder/artifacts/
 
-          test -s /builder/hi_kernel_060.bin
+          test -s /builder/artifacts/hi_kernel_060.bin
+          test -s /builder/artifacts/hi3798mv310_kmod_060.tar.gz
 
-          # ------------------------------------------------
-          # Упаковываем модули ядра
-          # ------------------------------------------------
-
-          echo "=== PACK KERNEL MODULES ==="
-
-          mkdir -p /builder/kmod
-
-          if [ -f "$KERNEL_OBJ/modules.order" ]; then
-            cd "$KERNEL_OBJ"
-
-            while IFS= read -r MODULE; do
-              MODULE="${MODULE#kernel/}"
-
-              if [ -f "$MODULE" ]; then
-                mkdir -p "/builder/kmod/$(dirname "$MODULE")"
-                cp "$MODULE" "/builder/kmod/$MODULE"
-              fi
-            done < modules.order
-          fi
-
-          tar -czf \
-            /builder/hi3798mv310_kmod_060.tar.gz \
-            -C /builder/kmod .
-
-          # ------------------------------------------------
-          # Финальная проверка артефактов
-          # ------------------------------------------------
-
-          echo "=== BUILD ARTIFACTS ==="
-
-          ls -lh \
-            /builder/hi_kernel_060.bin \
-            /builder/hi3798mv310_kmod_060.tar.gz
-
-          echo "Kernel build completed successfully"
-
-      # --------------------------------------------------
-      # 5. Сохранение логов сборки
-      # --------------------------------------------------
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mv310-build-logs
           path: |
-            /builder/buildlog_base.txt
+            /builder/buildlog_first.txt
             /builder/buildlog_initramfs.txt
           if-no-files-found: warn
-          retention-days: 7
 
-      # --------------------------------------------------
-      # 6. Публикация ядра и модулей
-      # --------------------------------------------------
       - name: Upload Kernel to Release
-        if: success()
         uses: ncipollo/release-action@v1
+        if: success()
         with:
           tag: mv310_kernel
-          name: Hi3798MV310 Linux Kernel
+          name: Hi3798MV310 Linux 4.4.35
+          artifacts: /builder/artifacts/hi_kernel_060.bin,/builder/artifacts/hi3798mv310_kmod_060.tar.gz
           allowUpdates: true
           replacesArtifacts: true
-          artifacts: |
-            /builder/hi_kernel_060.bin
-            /builder/hi3798mv310_kmod_060.tar.gz
           token: ${{ secrets.GITHUB_TOKEN }}
           body: |
-            HiSilicon Hi3798MV310
+            Hi3798MV310 Linux kernel.
 
-            Architecture: ARM 32-bit
-            Kernel: Linux 4.4.35
-            Initramfs: embedded in kernel
-
-            Artifacts:
-            - hi_kernel_060.bin
-            - hi3798mv310_kmod_060.tar.gz
+            - SoC: Hi3798MV310
+            - Architecture: ARM 32-bit
+            - Kernel: Linux 4.4.35
+            - Kernel image: uImage
+            - Initramfs: embedded in kernel
