@@ -18,17 +18,19 @@ jobs:
       - name: Initialization environment
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc g++ make bison flex bc zlib1g-dev libncurses5-dev lzma git cpio file
+          sudo apt-get install -y gcc g++ make bison flex bc zlib1g-dev libncurses5-dev lzma git cpio file wget
+
           sudo mkdir -p /builder
           sudo chown -R runner.runner /builder
 
-      - name: Prepare initramfs
-        run: |
-          cp -r ${GITHUB_WORKSPACE}/initramfs_build /builder/initramfs_build
-          chmod -R 755 /builder/initramfs_build
-          chmod 755 /builder/initramfs_build/init
-          chmod 755 /builder/initramfs_build/bin/busybox
-          ls -la /builder/initramfs_build/init /builder/initramfs_build/bin/busybox
+          # Скачать и установить toolchain HiSilicon
+          cd /builder
+          wget -q https://github.com/niclas-niclas/arm-himix100-linux/releases/download/v1.0/arm-himix100-linux.tar.xz
+          tar -xf arm-himix100-linux.tar.xz -C /opt/
+          rm arm-himix100-linux.tar.xz
+
+          # Добавить toolchain в PATH
+          echo "/opt/arm-himix100-linux/bin" >> $GITHUB_PATH
 
       - name: Build kernel with embedded initramfs
         working-directory: /builder
