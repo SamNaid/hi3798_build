@@ -45,8 +45,16 @@ jobs:
           sed -i "s/'CFG_HI_TOOL_MSP_DEBUG_SUPPORT=y'/'# CFG_HI_TOOL_MSP_DEBUG_SUPPORT is not set'/" ./cfg.mak
           cp -f ${GITHUB_WORKSPACE}/config_files/mv310Makefile source/msp/drv/Makefile
 
-          # Первый проход SDK — создаёт .config
+          # Загрузить окружение SDK (устанавливает PATH с компилятором)
           source ./env.sh
+
+          # Проверить, что компилятор доступен
+          echo "=== CHECK COMPILER ==="
+          which arm-himix100-linux-gcc || { echo "ERROR: compiler not in PATH"; exit 1; }
+          arm-himix100-linux-gcc --version
+
+          # Первый проход SDK — создаёт .config и собирает ядро
+          echo "=== FIRST BUILD ==="
           make linux -j4 2>&1 | tee /builder/buildlog_first.txt
 
           # Найти реальный .config
@@ -54,37 +62,27 @@ jobs:
           echo "Kernel config: $CFG"
           test -f "$CFG"
 
-          # Найти компилятор и добавить в PATH
-          GCC_PATH=$(find /builder/mv310 -type f -name arm-himix100-linux-gcc | head -1)
-          if [ -z "$GCC_PATH" ]; then
-            echo "ERROR: arm-himix100-linux-gcc not found"
-            exit 1
-          fi
-          export PATH=$(dirname "$GCC_PATH"):$PATH
-          echo "GCC found: $GCC_PATH"
-          arm-himix100-linux-gcc --version
-
-          # Патчить .config — добавить ВСЕ опции initramfs (включая зависимые)
+          # Патчить .config
           sed -i 's|^# CONFIG_BLK_DEV_INITRD is not set|CONFIG_BLK_DEV_INITRD=y|' "$CFG"
           sed -i 's|^CONFIG_INITRAMFS_SOURCE=.*|CONFIG_INITRAMFS_SOURCE="/builder/initramfs_build"|' "$CFG"
           sed -i 's|^# CONFIG_RD_GZIP is not set|CONFIG_RD_GZIP=y|' "$CFG"
-          
-          # Добавить зависимые опции (чтобы silentoldconfig не спрашивал)
           echo 'CONFIG_INITRAMFS_ROOT_UID=0' >> "$CFG"
           echo 'CONFIG_INITRAMFS_ROOT_GID=0' >> "$CFG"
 
           echo "=== PATCHED CONFIG ==="
           grep -E 'CONFIG_(BLK_DEV_INITRD|INITRAMFS_SOURCE|RD_GZIP|INITRAMFS_ROOT_)=' "$CFG"
 
-          # Запустить olddefconfig (автоматически разрешает все новые опции)
+          # Запустить olddefconfig (использует тот же PATH с компилятором)
           KERNEL_OBJ=$(dirname "$CFG")
+          echo "=== OLDDEFCONFIG ==="
           make -C source/kernel/linux-4.4.y O="$KERNEL_OBJ" ARCH=arm CROSS_COMPILE=arm-himix100-linux- olddefconfig 2>&1 | tee /builder/buildlog_olddefconfig.txt
 
-          # Проверить, что конфиг сохранился
+          # Проверить конфиг
           echo "=== CONFIG AFTER OLDDEFCONFIG ==="
           grep -E 'CONFIG_(BLK_DEV_INITRD|INITRAMFS_SOURCE|RD_GZIP)=' "$CFG"
 
-          # Собрать ядро
+          # Собрать ядро (использует тот же PATH)
+          echo "=== BUILD UIMAGE ==="
           make -C source/kernel/linux-4.4.y O="$KERNEL_OBJ" ARCH=arm CROSS_COMPILE=arm-himix100-linux- -j4 uImage 2>&1 | tee /builder/buildlog_initramfs.txt
 
           # Проверить результат
