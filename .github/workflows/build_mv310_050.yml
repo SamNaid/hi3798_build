@@ -1,54 +1,114 @@
-name: make mv310 050
+name: make mv310 060
 
 on:
   repository_dispatch:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-22.04
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Initialization environment
-        id: init
         run: |
-          sudo -E apt-get -y update
-          sudo -E apt-get -y install gcc make gettext bison flex bc zlib1g-dev libncurses5-dev lzma git
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ make bison flex bc zlib1g-dev libncurses5-dev lzma git cpio file
           sudo mkdir -p /builder
           sudo chown -R runner.runner /builder
-          echo "status=success" >> ${GITHUB_OUTPUT}
-      - name: make build
-        id: build
-        working-directory: /builder
-        if: ${{ steps.init.outputs.status }} == 'success' && !cancelled()
+
+      - name: Prepare initramfs
         run: |
-          git clone -q --single-branch --depth=1 --branch=v2.x https://github.com/cndeep/HiSTBLinuxV100R005C00SPC050 mv310
+          cp -r ${GITHUB_WORKSPACE}/initramfs_build /builder/initramfs_build
+          chmod -R 755 /builder/initramfs_build
+          chmod 755 /builder/initramfs_build/init
+          chmod 755 /builder/initramfs_build/bin/busybox
+          ls -la /builder/initramfs_build/init /builder/initramfs_build/bin/busybox
+
+      - name: Build kernel with embedded initramfs
+        working-directory: /builder
+        run: |
+          set -euo pipefail
+
+          # Клон SDK
+          git clone --depth=1 https://github.com/jasonFreeLab/HiSTBLinuxV100R005C00SPC060 mv310
           cd mv310
-          cp configs/hi3798mv310/hi3798mv31dmd_hi3798mv310_cfg.mak ./cfg.mak
+
+          # Применить конфигурацию
+          cp ${GITHUB_WORKSPACE}/config_files/hi3798mv310_defconfig source/kernel/linux-4.4.y/arch/arm/configs/hi3798mv310_defconfig
+          cp ${GITHUB_WORKSPACE}/config_files/hi3798mv31dmg_hi3798mv310_cfg.mak ./cfg.mak
+          sed -i "s/'CFG_HI_TOOL_MSP_DEBUG_SUPPORT=y'/'# CFG_HI_TOOL_MSP_DEBUG_SUPPORT is not set'/" ./cfg.mak
+          cp -f ${GITHUB_WORKSPACE}/config_files/mv310Makefile source/msp/drv/Makefile
+
+          # Загрузить окружение SDK (устанавливает PATH с компилятором)
           source ./env.sh
-          make hiboot
-          #ls -R /builder/mv310/out
-          make linux -j4 2>&1  | tee -a buildlog.txt
-          #ls -R /builder/mv310/out
-          cp /builder/mv310/out/hi3798mv310/hi3798mv31dmd/image/emmc_image/fastboot.bin /builder/fastboot_hi3798mv31dmd.bin
-          #tar -zcvf /builder/hi3798mv310_kmod.tar.gz /builder/mv310/out/hi3798mv310/hi3798mv31dmd/kmod/*
-          mkdir /builder/kmod
-          cd /builder/mv310/out/hi3798mv310/hi3798mv31dmd/obj/source/kernel/linux-4.4.y
-          cp modules.order 123.txt
-          sed -i "s/kernel\///" 123.txt
-          cat 123.txt
-          cp --parents $(cat 123.txt) /builder/kmod/
-          tar -zcvf /builder/hi3798mv310_kmod.tar.gz /builder/kmod/*
-          echo "status=success" >> ${GITHUB_OUTPUT}
+
+          # Проверить, что компилятор доступен
+          echo "=== CHECK COMPILER ==="
+          which arm-himix100-linux-gcc || { echo "ERROR: compiler not in PATH"; exit 1; }
+          arm-himix100-linux-gcc --version
+
+          # Первый проход SDK — создаёт .config и собирает ядро
+          echo "=== FIRST BUILD ==="
+          make linux -j4 2>&1 | tee /builder/buildlog_first.txt
+
+          # Найти реальный .config
+          CFG=$(find /builder/mv310/out -name .config -path '*linux-4.4.y*' | head -1)
+          echo "Kernel config: $CFG"
+          test -f "$CFG"
+
+          # Патчить .config
+          sed -i 's|^# CONFIG_BLK_DEV_INITRD is not set|CONFIG_BLK_DEV_INITRD=y|' "$CFG"
+          sed -i 's|^CONFIG_INITRAMFS_SOURCE=.*|CONFIG_INITRAMFS_SOURCE="/builder/initramfs_build"|' "$CFG"
+          sed -i 's|^# CONFIG_RD_GZIP is not set|CONFIG_RD_GZIP=y|' "$CFG"
+          echo 'CONFIG_INITRAMFS_ROOT_UID=0' >> "$CFG"
+          echo 'CONFIG_INITRAMFS_ROOT_GID=0' >> "$CFG"
+
+          echo "=== PATCHED CONFIG ==="
+          grep -E 'CONFIG_(BLK_DEV_INITRD|INITRAMFS_SOURCE|RD_GZIP|INITRAMFS_ROOT_)=' "$CFG"
+
+          # Запустить olddefconfig (использует тот же PATH с компилятором)
+          KERNEL_OBJ=$(dirname "$CFG")
+          echo "=== OLDDEFCONFIG ==="
+          make -C source/kernel/linux-4.4.y O="$KERNEL_OBJ" ARCH=arm CROSS_COMPILE=arm-himix100-linux- olddefconfig 2>&1 | tee /builder/buildlog_olddefconfig.txt
+
+          # Проверить конфиг
+          echo "=== CONFIG AFTER OLDDEFCONFIG ==="
+          grep -E 'CONFIG_(BLK_DEV_INITRD|INITRAMFS_SOURCE|RD_GZIP)=' "$CFG"
+
+          # Собрать ядро (использует тот же PATH)
+          echo "=== BUILD UIMAGE ==="
+          make -C source/kernel/linux-4.4.y O="$KERNEL_OBJ" ARCH=arm CROSS_COMPILE=arm-himix100-linux- -j4 uImage 2>&1 | tee /builder/buildlog_initramfs.txt
+
+          # Проверить результат
+          UIMAGE="$KERNEL_OBJ/arch/arm/boot/uImage"
+          test -s "$UIMAGE"
+          ls -lh "$UIMAGE"
+
+          # Скопировать
+          cp "$UIMAGE" /builder/hi_kernel_060.bin
+
+          # Модули
+          mkdir -p /builder/kmod
+          cd "$KERNEL_OBJ"
+          find . -name '*.ko' -exec cp --parents {} /builder/kmod/ \;
+          tar -czf /builder/hi3798mv310_kmod_060.tar.gz -C /builder/kmod .
+
+          echo "=== ARTIFACTS ==="
+          ls -lh /builder/hi_kernel_060.bin /builder/hi3798mv310_kmod_060.tar.gz
+
       - name: Upload Kernel to Release
-        id: tar
-        uses: ncipollo/release-action@main
-        if: ${{ steps.build.outputs.status }} == 'success' && !cancelled()
+        uses: ncipollo/release-action@v1
         with:
           tag: mv310_kernel
-          #artifacts: /builder/hi3798mv310_image.tar,/builder/hi3798mv310_kmod.tar.gz
-          artifacts: /builder/fastboot_hi3798mv31dmd.bin,/builder/mv310/out/hi3798mv310/hi3798mv31dmd/image/emmc_image/hi_kernel.bin,/builder/hi3798mv310_kmod.tar.gz
+          artifacts: /builder/hi_kernel_060.bin,/builder/hi3798mv310_kmod_060.tar.gz
           allowUpdates: true
+          replacesArtifacts: true
           token: ${{ secrets.GITHUB_TOKEN }}
           body: |
-            - 海思3798Mv310内核，32位。
+            Hi3798MV310 Linux kernel with embedded initramfs.
