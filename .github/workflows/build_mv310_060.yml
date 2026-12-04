@@ -16,96 +16,78 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Initialization environment
+        id: init
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc g++ make bison flex bc zlib1g-dev libncurses5-dev lzma git cpio file wget
-
+          sudo -E apt-get -y update
+          sudo -E apt-get -y install gcc make gettext bison flex bc zlib1g-dev libncurses5-dev lzma git
           sudo mkdir -p /builder
           sudo chown -R runner.runner /builder
+          echo "status=success" >> ${GITHUB_OUTPUT}
 
-          # Скачать и установить toolchain HiSilicon
-          cd /builder
-          wget -q https://github.com/niclas-niclas/arm-himix100-linux/releases/download/v1.0/arm-himix100-linux.tar.xz
-          tar -xf arm-himix100-linux.tar.xz -C /opt/
-          rm arm-himix100-linux.tar.xz
-
-          # Добавить toolchain в PATH
-          echo "/opt/arm-himix100-linux/bin" >> $GITHUB_PATH
-
-      - name: Build kernel with embedded initramfs
-        working-directory: /builder
+      - name: Prepare initramfs
+        id: initramfs
         run: |
-          set -euo pipefail
+          ROOT=/builder/initramfs_build
+          mkdir -p $ROOT/{bin,dev,etc/init.d,proc,sys,tmp,mnt,root}
+          cd $ROOT
+          wget -q https://busybox.net/downloads/binaries/1.31.0-defconfig-multiarch-musl/busybox-armv7l -O bin/busybox
+          chmod 755 bin/busybox
+          for app in sh mount umount ifconfig tftp dd ls cat echo mkdir sleep; do
+            ln -sf busybox bin/$app
+          done
+          printf 'root:x:0:0:root:/root:/bin/sh\n' > etc/passwd
+          printf 'root:x:0:\n' > etc/group
+          cat > init <<'INITEOF'
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+echo "=== Minimal Linux on Hi3798MV310 ==="
+ifconfig eth0 10.104.10.50 netmask 255.255.255.0 up
+echo "Network: 10.104.10.50 (PC must be 10.104.10.100)"
+echo "Install full system:"
+echo "  tftp -g -r rootfs.img -l /tmp/rootfs.img 10.104.10.100"
+echo "  dd if=/tmp/rootfs.img of=/dev/mmcblk0p22 bs=4M"
+exec /bin/sh
+INITEOF
+          chmod 755 init
+          ls -la $ROOT $ROOT/bin
+          echo "status=success" >> ${GITHUB_OUTPUT}
 
-          # Клон SDK
+      - name: make build
+        id: build
+        working-directory: /builder
+        if: ${{ steps.initramfs.outputs.status == 'success' && !cancelled() }}
+        run: |
           git clone --depth=1 https://github.com/jasonFreeLab/HiSTBLinuxV100R005C00SPC060 mv310
+          DEFCFG=mv310/source/kernel/linux-4.4.y/arch/arm/configs/hi3798mv310_defconfig
+          cp ${GITHUB_WORKSPACE}/config_files/hi3798mv310_defconfig $DEFCFG
+          cat >> $DEFCFG <<'CFGEOF'
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_INITRAMFS_SOURCE="/builder/initramfs_build"
+CONFIG_RD_GZIP=y
+CONFIG_INITRAMFS_ROOT_UID=0
+CONFIG_INITRAMFS_ROOT_GID=0
+CFGEOF
           cd mv310
-
-          # Применить конфигурацию
-          cp ${GITHUB_WORKSPACE}/config_files/hi3798mv310_defconfig source/kernel/linux-4.4.y/arch/arm/configs/hi3798mv310_defconfig
           cp ${GITHUB_WORKSPACE}/config_files/hi3798mv31dmg_hi3798mv310_cfg.mak ./cfg.mak
           sed -i "s/'CFG_HI_TOOL_MSP_DEBUG_SUPPORT=y'/'# CFG_HI_TOOL_MSP_DEBUG_SUPPORT is not set'/" ./cfg.mak
           cp -f ${GITHUB_WORKSPACE}/config_files/mv310Makefile source/msp/drv/Makefile
-
-          # Загрузить окружение SDK (устанавливает PATH с компилятором)
           source ./env.sh
-
-          # Проверить, что компилятор доступен
-          echo "=== CHECK COMPILER ==="
-          which arm-himix100-linux-gcc || { echo "ERROR: compiler not in PATH"; exit 1; }
-          arm-himix100-linux-gcc --version
-
-          # Первый проход SDK — создаёт .config и собирает ядро
-          echo "=== FIRST BUILD ==="
-          make linux -j4 2>&1 | tee /builder/buildlog_first.txt
-
-          # Найти реальный .config
-          CFG=$(find /builder/mv310/out -name .config -path '*linux-4.4.y*' | head -1)
-          echo "Kernel config: $CFG"
-          test -f "$CFG"
-
-          # Патчить .config
-          sed -i 's|^# CONFIG_BLK_DEV_INITRD is not set|CONFIG_BLK_DEV_INITRD=y|' "$CFG"
-          sed -i 's|^CONFIG_INITRAMFS_SOURCE=.*|CONFIG_INITRAMFS_SOURCE="/builder/initramfs_build"|' "$CFG"
-          sed -i 's|^# CONFIG_RD_GZIP is not set|CONFIG_RD_GZIP=y|' "$CFG"
-          echo 'CONFIG_INITRAMFS_ROOT_UID=0' >> "$CFG"
-          echo 'CONFIG_INITRAMFS_ROOT_GID=0' >> "$CFG"
-
-          echo "=== PATCHED CONFIG ==="
-          grep -E 'CONFIG_(BLK_DEV_INITRD|INITRAMFS_SOURCE|RD_GZIP|INITRAMFS_ROOT_)=' "$CFG"
-
-          # Запустить olddefconfig (использует тот же PATH с компилятором)
-          KERNEL_OBJ=$(dirname "$CFG")
-          echo "=== OLDDEFCONFIG ==="
-          make -C source/kernel/linux-4.4.y O="$KERNEL_OBJ" ARCH=arm CROSS_COMPILE=arm-himix100-linux- olddefconfig 2>&1 | tee /builder/buildlog_olddefconfig.txt
-
-          # Проверить конфиг
-          echo "=== CONFIG AFTER OLDDEFCONFIG ==="
-          grep -E 'CONFIG_(BLK_DEV_INITRD|INITRAMFS_SOURCE|RD_GZIP)=' "$CFG"
-
-          # Собрать ядро (использует тот же PATH)
-          echo "=== BUILD UIMAGE ==="
-          make -C source/kernel/linux-4.4.y O="$KERNEL_OBJ" ARCH=arm CROSS_COMPILE=arm-himix100-linux- -j4 uImage 2>&1 | tee /builder/buildlog_initramfs.txt
-
-          # Проверить результат
-          UIMAGE="$KERNEL_OBJ/arch/arm/boot/uImage"
-          test -s "$UIMAGE"
-          ls -lh "$UIMAGE"
-
-          # Скопировать
-          cp "$UIMAGE" /builder/hi_kernel_060.bin
-
-          # Модули
-          mkdir -p /builder/kmod
-          cd "$KERNEL_OBJ"
-          find . -name '*.ko' -exec cp --parents {} /builder/kmod/ \;
-          tar -czf /builder/hi3798mv310_kmod_060.tar.gz -C /builder/kmod .
-
-          echo "=== ARTIFACTS ==="
-          ls -lh /builder/hi_kernel_060.bin /builder/hi3798mv310_kmod_060.tar.gz
+          make linux -j4 2>&1 | tee -a buildlog.txt
+          cp out/hi3798mv310/hi3798mv31dmg/image/emmc_image/hi_kernel.bin /builder/hi_kernel_060.bin
+          ls -lh /builder/hi_kernel_060.bin
+          mkdir /builder/kmod
+          cd out/hi3798mv310/hi3798mv31dmg/obj/source/kernel/linux-4.4.y
+          cp modules.order 123.txt
+          sed -i "s/kernel\///" 123.txt
+          cp --parents $(cat 123.txt) /builder/kmod/
+          tar -zcvf /builder/hi3798mv310_kmod_060.tar.gz /builder/kmod/*
+          echo "status=success" >> ${GITHUB_OUTPUT}
 
       - name: Upload Kernel to Release
         uses: ncipollo/release-action@v1
+        if: ${{ steps.build.outputs.status == 'success' && !cancelled() }}
         with:
           tag: mv310_kernel
           artifacts: /builder/hi_kernel_060.bin,/builder/hi3798mv310_kmod_060.tar.gz
@@ -113,4 +95,4 @@ jobs:
           replacesArtifacts: true
           token: ${{ secrets.GITHUB_TOKEN }}
           body: |
-            Hi3798MV310 Linux kernel with embedded initramfs.
+            Hi3798MV310 kernel with embedded initramfs (busybox shell + network).
