@@ -147,10 +147,9 @@ jobs:
         "$CONFIG_TOOL" --file "$DEFCONFIG" --set-str INITRAMFS_SOURCE /builder/initramfs.cpio
         "$CONFIG_TOOL" --file "$DEFCONFIG" --set-val INITRAMFS_ROOT_UID 0
         "$CONFIG_TOOL" --file "$DEFCONFIG" --set-val INITRAMFS_ROOT_GID 0
-        for method in NONE BZIP2 LZMA XZ LZO LZ4; do
-          "$CONFIG_TOOL" --file "$DEFCONFIG" --disable "INITRAMFS_COMPRESSION_$method"
-        done
-        "$CONFIG_TOOL" --file "$DEFCONFIG" --enable INITRAMFS_COMPRESSION_GZIP
+        # This vendor kernel selects the built-in archive suffix via CONFIG_RD_GZIP.
+        # It has no CONFIG_INITRAMFS_COMPRESSION_* Kconfig symbols.
+        # usr/Makefile assigns .gz last when RD_GZIP=y, even if other RD_* are enabled.
         # Resolve newly enabled options non-interactively during SDK prepare.
         # Preserve every other SDK flag and preparation step.
         python3 - "$SDK/source/kernel/Makefile" <<'PY'
@@ -168,7 +167,7 @@ jobs:
         CFG="$OBJ/.config"
         grep -Fx 'CONFIG_BLK_DEV_INITRD=y' "$CFG"
         grep -Fx 'CONFIG_INITRAMFS_SOURCE="/builder/initramfs.cpio"' "$CFG"
-        grep -Fx 'CONFIG_INITRAMFS_COMPRESSION_GZIP=y' "$CFG"
+        grep -Fx 'CONFIG_RD_GZIP=y' "$CFG"
         cp "$CFG" "$ART/kernel.config"
         # Verify the ACTUAL archive built into the kernel, not merely its size.
         gzip -t "$OBJ/usr/initramfs_data.cpio.gz"
