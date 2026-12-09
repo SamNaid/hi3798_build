@@ -1,4 +1,4 @@
-name: make mv310 060 - auto DHCP
+name: make mv310 060 - universal rootfs label
 'on':
   workflow_dispatch: {}
 permissions:
@@ -99,9 +99,81 @@ jobs:
         /bin/busybox --install -s /bin
         /bin/busybox mount -t tmpfs tmpfs /tmp
         /bin/busybox ifconfig lo up
+
+        # Try the prepared SD before starting any rescue DHCP client.
+        # Boot argument sdroot=off forces rescue mode without touching the SD.
+        ROOT_LABEL=HISDROOT
+        sd_handoff_failed() {
+          echo 'SD_HANDOFF_FAILED: no reboot; inspect mounts from this emergency console.'
+          while :; do
+            /bin/busybox setsid /bin/busybox cttyhack /bin/busybox sh -i
+            /bin/busybox sleep 1
+          done
+        }
+        if ! /bin/busybox grep -qw 'sdroot=off' /proc/cmdline; then
+          echo 'ROOTFS_SEARCH: scanning SD/USB partitions for LABEL=HISDROOT (20 seconds).'
+          # Wait the complete window to catch slowly appearing devices and duplicates.
+          n=0
+          while [ "$n" -lt 20 ]; do
+            /bin/busybox sleep 1
+            n=$((n + 1))
+          done
+          sddev=
+          matches=0
+          for candidate in /dev/mmcblk*p[0-9]* /dev/sd*[0-9] /dev/nvme*n*p[0-9]*; do
+            [ -b "$candidate" ] || continue
+            ident=$(/bin/busybox blkid "$candidate" 2>/dev/null)
+            case "$ident" in
+              *"LABEL=\"$ROOT_LABEL\""*)
+                matches=$((matches + 1))
+                sddev=$candidate
+                echo "ROOTFS_MATCH: $candidate"
+                ;;
+            esac
+          done
+          if [ "$matches" -gt 1 ]; then
+            echo 'ROOTFS_DUPLICATE_LABEL: disconnect duplicates; staying in rescue.'
+            sddev=
+          fi
+          if [ -n "$sddev" ]; then
+            /bin/busybox mkdir -p /newroot
+            if /bin/busybox mount -t ext4 -o ro,noload "$sddev" /newroot; then
+              if /bin/busybox chroot /newroot /bin/sh -c 'test -x /sbin/init'; then
+                # Unmount and mount normally: do not keep the journal disabled for RW use.
+                if /bin/busybox umount /newroot; then
+                  if /bin/busybox mount -t ext4 -o rw "$sddev" /newroot; then
+                    echo "SDROOT_READY: $sddev -> /sbin/init"
+                    /bin/busybox mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run
+                    /bin/busybox mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /newroot/run || sd_handoff_failed
+                    # Rootfs networking will be managed by Debian ifupdown, not rescue udhcpc.
+                    /bin/busybox mount -o move /sys /newroot/sys || sd_handoff_failed
+                    /bin/busybox mount -o move /proc /newroot/proc || sd_handoff_failed
+                    /bin/busybox mount -o move /dev /newroot/dev || sd_handoff_failed
+                    exec /bin/busybox switch_root /newroot /sbin/init
+                    sd_handoff_failed
+                  else
+                    echo 'SDROOT_RW_MOUNT_FAILED: keeping rescue system.'
+                  fi
+                else
+                  echo 'SDROOT_UNMOUNT_FAILED: keeping rescue system.'
+                fi
+              else
+                echo 'SDROOT_PREFLIGHT_FAILED: keeping rescue system.'
+                /bin/busybox umount /newroot
+              fi
+            else
+              echo 'SDROOT_RO_MOUNT_FAILED: keeping rescue system.'
+            fi
+          else
+            echo 'SDROOT_NOT_FOUND: keeping rescue system.'
+          fi
+        else
+          echo 'SDROOT_DISABLED: keeping rescue system.'
+        fi
+
         printf '\n=== HI3798MV310_INITRAMFS_OK ===\n'
-        printf 'Rescue shell in RAM. Internal storage has NOT been mounted or written by this init.\n'
-        printf 'No SSH server or full Debian/Ubuntu rootfs is installed.\n'
+        printf 'Rescue shell in RAM. Check mount output before removing any storage.\n'
+        printf 'Rescue SSH server is not installed; external rootfs was not started.\n'
         # Run continuously in the background: obtain and renew the DHCP lease.
         # A missing cable/DHCP server must not block the serial console.
         if [ -d /sys/class/net/eth0 ]; then
@@ -160,6 +232,7 @@ jobs:
         dir /sys 0555 0 0
         dir /tmp 01777 0 0
         dir /mnt 0755 0 0
+        dir /newroot 0755 0 0
         dir /root 0700 0 0
         nod /dev/console 0600 0 0 c 5 1
         nod /dev/null 0666 0 0 c 1 3
@@ -233,6 +306,9 @@ jobs:
         assert entries['dev/console'][2][9:11]==[5,1]
         assert b'HI3798MV310_INITRAMFS_OK' in entries['init'][1]
         assert b'AUTO_DHCP_ENABLED' in entries['init'][1]
+        assert b'SDROOT_READY' in entries['init'][1]
+        assert b'ROOTFS_DUPLICATE_LABEL' in entries['init'][1]
+        assert b'ROOT_LABEL=HISDROOT' in entries['init'][1]
         assert entries['etc/udhcpc.script'][0] & 0o111
         assert entries['etc/udhcpc.script'][1]==Path('/builder/root/etc/udhcpc.script').read_bytes()
         print('EMBEDDED_INITRAMFS_VERIFIED_OK')
@@ -268,11 +344,11 @@ jobs:
     - name: Publish separate test release
       uses: ncipollo/release-action@v1
       with:
-        tag: mv310_initramfs_autodhcp
-        name: Hi3798MV310 - rescue initramfs with auto DHCP
+        tag: mv310_rootfs_label
+        name: Hi3798MV310 - rootfs by label HISDROOT
         artifacts: /builder/artifacts/*
         allowUpdates: true
         replacesArtifacts: true
         token: ${{ secrets.GITHUB_TOKEN }}
-        body: Kernel with verified embedded static ARM BusyBox initramfs. UART rescue shell with automatic DHCP and lease
-          renewal; not a full Debian/Ubuntu disk image. No eMMC flashing is performed.
+        body: Find exactly one partition labeled HISDROOT after 20 seconds; preflight ext4 and init, then switch_root. No
+          UUID binding. sdroot=off forces rescue. Hardware support depends on kernel drivers. No automatic eMMC flashing.
