@@ -1,6 +1,6 @@
 name: ARM64 handoff + corrected DTB - RAM test only
-true:
-  workflow_dispatch: null
+'on':
+  workflow_dispatch: {}
 permissions:
   contents: read
 jobs:
