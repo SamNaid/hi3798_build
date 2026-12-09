@@ -1,0 +1,90 @@
+name: ARM64 handoff smoke - RAM test only
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout pinned experimental MV310 sources
+        uses: actions/checkout@v4
+        with:
+          repository: chenmiaoming/HiSTBLinuxV100R005C00SPC070-HG680-KA
+          ref: c9e4a80647652f21e0559a07c9a2749b4a7a78ca
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/hg680ka
+            tools/hg680ka
+            tools/linux/toolchains/aarch64-histbv100-linux
+            source/kernel/arm-trusted-firmware
+          sparse-checkout-cone-mode: true
+
+      - name: Install host dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential device-tree-compiler file u-boot-tools
+
+      - name: Build BL31 and tiny ARM64 UART payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/arm64-logs"
+          bash scripts/hg680ka/build-arm64-atf-smoke.sh "$RUNNER_TEMP/arm64-smoke" 2>&1 | tee "$RUNNER_TEMP/arm64-logs/build.log"
+
+      - name: Verify artifacts and record transfer checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ART="$RUNNER_TEMP/arm64-smoke/artifacts"
+          export ART
+          test -s "$ART/hg680ka-arm64-smoke.fip"
+          test -s "$ART/bl31.elf"
+          test -s "$ART/bl33-smoke.elf"
+          readelf -h "$ART/bl31.elf" | tee "$ART/BL31-ELF-HEADER.txt"
+          grep -E 'Entry point address:[[:space:]]+0x8020000$' "$ART/BL31-ELF-HEADER.txt"
+          readelf -h "$ART/bl33-smoke.elf" | grep -F AArch64
+          mkimage -l "$ART/bl33-smoke.uImage"
+          (cd "$ART" && sha256sum -c SHA256SUMS)
+          python3 - <<'PY'
+          import os, pathlib, struct, zlib, hashlib
+          p = pathlib.Path(os.environ['ART']) / 'hg680ka-arm64-smoke.fip'
+          b = p.read_bytes()
+          assert len(b) < 0x1000000, 'Unexpectedly large smoke test'
+          assert struct.unpack_from('<I', b)[0] == 0xaa640001, 'Bad FIP magic'
+          lines = [
+              'EXPERIMENTAL HG680-KA/MV310 ARM64 HANDOFF TEST; NOT A LINUX IMAGE.',
+              'Hardware compatibility with your board is not yet confirmed.',
+              'Do not flash this file or overwrite U-Boot. RAM-only test.',
+              'Source commit: c9e4a80647652f21e0559a07c9a2749b4a7a78ca',
+              f'File: {p.name}',
+              f'Size decimal: {len(b)}',
+              f'Size hex: 0x{len(b):x}',
+              f'CRC32: {zlib.crc32(b) & 0xffffffff:08x}',
+              f'SHA256: {hashlib.sha256(b).hexdigest()}',
+          ]
+          text = '\n'.join(lines) + '\n'
+          (p.parent / 'TRANSFER-INFO.txt').write_text(text)
+          print(text)
+          PY
+
+      - name: Upload build log even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-smoke-build-log
+          path: ${{ runner.temp }}/arm64-logs/
+          if-no-files-found: warn
+
+      - name: Upload experimental handoff test
+        uses: actions/upload-artifact@v4
+        with:
+          name: mv310-arm64-smoke-RAM-ONLY
+          path: ${{ runner.temp }}/arm64-smoke/artifacts/
+          if-no-files-found: error
