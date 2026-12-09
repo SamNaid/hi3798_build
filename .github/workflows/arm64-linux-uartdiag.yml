@@ -69,7 +69,7 @@ jobs:
         \ <sys/utsname.h>\n#include <sys/stat.h>\n#include <sys/sysmacros.h>\n#include <fcntl.h>\n#include <unistd.h>\n#include\
         \ <stdio.h>\n#include <string.h>\n#include <errno.h>\n#include <stdarg.h>\n#include <time.h>\nstatic int logfd=-1;\n\
         static void logmsg(const char *fmt,...) {\n    char b[1024];va_list ap;va_start(ap,fmt);\n    int n=vsnprintf(b,sizeof\
-        \ b,fmt,ap);va_end(ap);\n    if(n<0)return;\n    size_t len=strnlen(b,sizeof b);\n    (void)write(logfd,b,len);\n\
+        \ b,fmt,ap);va_end(ap);\n    if(n<0)return;\n    size_t len=strnlen(b,sizeof b);\n    if (write(logfd,b,len) < 0) return;\n\
         }\nstatic void dump(const char *path) {\n    char b[512];int fd=open(path,O_RDONLY);\n    if(fd<0){logmsg(\"<5>RAMDIAG:\
         \ open %s errno=%d\\n\",path,errno);return;}\n    logmsg(\"<5>RAMDIAG: BEGIN %s\\n\",path);\n    ssize_t n;\n    while((n=read(fd,b,sizeof(b)-1))>0){b[n]=0;logmsg(\"\
         <5>RAMDIAG DATA: %s\",b);}\n    close(fd);logmsg(\"<5>RAMDIAG: END %s\\n\",path);\n}\nstatic void delay(unsigned sec)\
