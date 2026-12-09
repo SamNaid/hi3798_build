@@ -1,0 +1,134 @@
+name: ARM64 handoff + corrected DTB - RAM test only
+true:
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+    - name: Checkout pinned experimental MV310 sources
+      uses: actions/checkout@v4
+      with:
+        repository: chenmiaoming/HiSTBLinuxV100R005C00SPC070-HG680-KA
+        ref: c9e4a80647652f21e0559a07c9a2749b4a7a78ca
+        fetch-depth: 1
+        persist-credentials: false
+        sparse-checkout: 'scripts/hg680ka
+
+          tools/hg680ka
+
+          tools/linux/toolchains/aarch64-histbv100-linux
+
+          source/kernel/arm-trusted-firmware
+
+          '
+        sparse-checkout-cone-mode: true
+    - name: Install host dependencies
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends build-essential device-tree-compiler file u-boot-tools
+    - name: Adapt DTB handoff to verified U-Boot ABI
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        from pathlib import Path
+        p=Path('source/kernel/arm-trusted-firmware/plat/hisilicon/hi3798mv310/hisi_bl31_setup.c')
+        s=p.read_text()
+        anchor='void bl31_plat_arch_setup(void)'
+        assert s.count(anchor)==1
+        s=s.replace(anchor,'static uint32_t mv310_read_be32(uintptr_t address)\n{\n    const unsigned char *p = (const unsigned char *)address;\n    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |\n           ((uint32_t)p[2] << 8) | (uint32_t)p[3];\n}\n\n'+anchor)
+        a=s.index('\t/*\n\t * Factory Fastboot passes arg2')
+        b=s.index('\n\tINFO("Move bl33',a)
+        s=s[:a]+'    /* This U-Boot leaves arg0=0. Recover the DTB from the checked legacy\n     * header immediately before BL33 data; never copy from physical zero.\n     * This is a bounded RAM-only test, not a general-purpose FIP parser. */\n    if ((bl33_src < 0x01000040UL) || (bl33_src >= 0x10000000UL) ||\n        (vendor_bl33_size < 44) || (vendor_bl33_size > 0x01000000UL) ||\n        ((bl33_src + vendor_bl33_size) > 0x10000000UL) ||\n        (atags_end != 0x00010100UL) || (bl33_dst != 0x00080000UL)) {\n        ERROR("FDT_FIX: invalid source/destination bounds\\n");\n        panic();\n    }\n    if (mv310_read_be32(bl33_src - 64) != 0x27051956U) {\n        ERROR("FDT_FIX: missing legacy uImage header\\n");\n        panic();\n    }\n    bl33_size = mv310_read_be32(bl33_src - 64 + 12);\n    if ((bl33_size < 4) || (bl33_size > vendor_bl33_size - 40)) {\n        ERROR("FDT_FIX: invalid BL33 payload length\\n");\n        panic();\n    }\n    fdt = bl33_src + bl33_size;\n    if ((fdt & 7) || (mv310_read_be32(fdt) != 0xd00dfeedU)) {\n        ERROR("FDT_FIX: bad or unaligned FDT header\\n");\n        panic();\n    }\n    dtb_size = mv310_read_be32(fdt + 4);\n    if ((dtb_size < 40) || (dtb_size > vendor_bl33_size - bl33_size) ||\n        (dtb_size > fdt_max_size) || (dtb_size > 0x00020000UL) ||\n        (mv310_read_be32(fdt + 8) >= dtb_size) ||\n        (mv310_read_be32(fdt + 12) >= dtb_size) ||\n        (mv310_read_be32(fdt + 16) >= dtb_size) ||\n        (mv310_read_be32(fdt + 20) != 17) ||\n        (mv310_read_be32(fdt + 24) > 17)) {\n        ERROR("FDT_FIX: invalid FDT size/offsets/version\\n");\n        panic();\n    }\n    INFO("FDT_RECOVERED_FROM_UIMAGE: src=0x%lx size=%lu Bytes\\n",\n         fdt, (unsigned long)dtb_size);\n'+s[b:]
+        needle='\tmemmove((void *)atags_end, (const void *)fdt, dtb_size);'
+        assert s.count(needle)==1
+        s=s.replace(needle,needle+'\n    if (memcmp((const void *)atags_end, (const void *)fdt, (size_t)dtb_size) != 0) {\n        ERROR("FDT_FIX: relocated DTB differs from source\\n");\n        panic();\n    }\n    INFO("FDT_COPY_VERIFIED\\n");\n')
+        p.write_text(s)
+        p=Path('tools/hg680ka/arm64-smoke/start.S')
+        s=p.read_text()
+        needle='        adr     x0, psci_version_prefix'
+        assert s.count(needle)==1
+        s=s.replace(needle,'        /* Check the actual relocated FDT and entry ABI, not just BL31 logs. */\n        movz    x0, #0x0100\n        movk    x0, #0x0001, lsl #16\n        cmp     x23, x0\n        b.ne    fdt_bad\n        tst     x23, #7\n        b.ne    fdt_bad\n        orr     x0, x24, x25\n        orr     x0, x0, x26\n        cbnz    x0, fdt_bad\n        ldr     w0, [x23]\n        rev     w0, w0\n        movz    w1, #0xfeed\n        movk    w1, #0xd00d, lsl #16\n        cmp     w0, w1\n        b.ne    fdt_bad\n        ldr     w27, [x23, #4]\n        rev     w27, w27\n        cmp     w27, #40\n        b.lo    fdt_bad\n        movz    w1, #2, lsl #16\n        cmp     w27, w1\n        b.hi    fdt_bad\n        ldr     w0, [x23, #20]\n        rev     w0, w0\n        cmp     w0, #17\n        b.ne    fdt_bad\n        adr     x0, fdt_ok_text\n        bl      puts\n        mov     x0, x27\n        bl      put_hex64\n        adr     x0, newline\n        bl      puts\n        b       fdt_checked\nfdt_bad:\n        adr     x0, fdt_bad_text\n        bl      puts\nfdt_bad_wait:\n        wfi\n        b       fdt_bad_wait\nfdt_checked:\n'+needle)
+        s=s.replace("psci_version_prefix:\n",'fdt_ok_text:\n        .asciz "FDT_HEADER_OK: totalsize=0x"\nfdt_bad_text:\n        .asciz "FDT_HEADER_BAD: stopping before CPU_ON.\\r\\n"\n'+"psci_version_prefix:\n")
+        s+='\n.balign 8, 0\n'
+        p.write_text(s)
+        print('PATCH_APPLIED: bounded DTB recovery + ARM64 header check')
+        PY
+    - name: Build BL31 and tiny ARM64 UART payload
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/arm64-logs"
+        bash scripts/hg680ka/build-arm64-atf-smoke.sh "$RUNNER_TEMP/arm64-smoke" 2>&1 | tee "$RUNNER_TEMP/arm64-logs/build.log"
+    - name: Verify artifacts and record transfer checksums
+      shell: bash
+      run: |
+        set -euo pipefail
+        ART="$RUNNER_TEMP/arm64-smoke/artifacts"
+        export ART
+        test -s "$ART/hg680ka-arm64-smoke.fip"
+        test -s "$ART/bl31.elf"
+        test -s "$ART/bl33-smoke.elf"
+        readelf -h "$ART/bl31.elf" | tee "$ART/BL31-ELF-HEADER.txt"
+        grep -E 'Entry point address:[[:space:]]+0x8020000$' "$ART/BL31-ELF-HEADER.txt"
+        readelf -h "$ART/bl33-smoke.elf" | grep -F AArch64
+        mkimage -l "$ART/bl33-smoke.uImage"
+        (cd "$ART" && sha256sum -c SHA256SUMS)
+        python3 - <<'PY'
+        import os, pathlib, struct, zlib, hashlib
+        p = pathlib.Path(os.environ['ART']) / 'hg680ka-arm64-smoke.fip'
+        b = p.read_bytes()
+        assert len(b) < 0x1000000, 'Unexpectedly large smoke test'
+        assert struct.unpack_from('<I', b)[0] == 0xaa640001, 'Bad FIP magic'
+        # Validate the ARM64 legacy image and trailing DTB inside the FIP.
+        entries=[]
+        for pos in range(16, min(len(b)-39, 4096), 40):
+            uid, off, size, flags = struct.unpack_from('<16sQQQ', b, pos)
+            if uid == bytes(16): break
+            assert off + size <= len(b)
+            entries.append((off, size))
+        found=False
+        for off, size in entries:
+            if b[off:off+4] != bytes.fromhex('27051956'): continue
+            payload_size = struct.unpack_from('>I', b, off+12)[0]
+            assert payload_size > 0 and 64 + payload_size + 40 <= size
+            fdt_off = off + 64 + payload_size
+            assert fdt_off % 8 == 0
+            assert b[fdt_off:fdt_off+4] == bytes.fromhex('d00dfeed')
+            dtb_size = struct.unpack_from('>I', b, fdt_off+4)[0]
+            assert 40 <= dtb_size <= size-64-payload_size
+            print(f'FIP_DTB_LAYOUT_OK: payload={payload_size}, dtb={dtb_size}, dtb_offset=0x{fdt_off:x}')
+            found=True
+        assert found, 'ARM64 uImage + DTB not found'
+        lines = [
+            'EXPERIMENTAL HG680-KA/MV310 ARM64 HANDOFF TEST; NOT A LINUX IMAGE.',
+            'DTB recovery/check test; Linux is not included.',
+            'Do not flash this file or overwrite U-Boot. RAM-only test.',
+            'Source: c9e4a80647652f21e0559a07c9a2749b4a7a78ca + inline DTB recovery patch',
+            f'File: {p.name}',
+            f'Size decimal: {len(b)}',
+            f'Size hex: 0x{len(b):x}',
+            f'CRC32: {zlib.crc32(b) & 0xffffffff:08x}',
+            f'SHA256: {hashlib.sha256(b).hexdigest()}',
+        ]
+        text = '\n'.join(lines) + '\n'
+        (p.parent / 'TRANSFER-INFO.txt').write_text(text)
+        print(text)
+        PY
+    - name: Upload build log even on failure
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: arm64-smoke-build-log
+        path: ${{ runner.temp }}/arm64-logs/
+        if-no-files-found: warn
+    - name: Upload experimental handoff test
+      uses: actions/upload-artifact@v4
+      with:
+        name: mv310-arm64-dtb-smoke-RAM-ONLY
+        path: ${{ runner.temp }}/arm64-smoke/artifacts/
+        if-no-files-found: error
