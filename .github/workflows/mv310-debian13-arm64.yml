@@ -1,0 +1,205 @@
+name: MV310 Debian 13 ARM64 rootfs
+'on':
+  workflow_dispatch:
+    inputs:
+      ssh_public_key:
+        description: Optional PUBLIC SSH key for qwer. Leave blank for UART access; never enter a password/private key.
+        required: false
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+    - name: Install native ARM64 bootstrap tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = aarch64
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends debootstrap gnupg ca-certificates curl zstd acl attr openssh-client
+    - name: Build Debian ARM64 filesystem (no device writes)
+      shell: bash
+      env:
+        SSH_PUBLIC_KEY: ${{ inputs.ssh_public_key }}
+      run: |
+        set -euo pipefail
+        cat > build-rootfs.sh <<'MV310_ROOTFS_EOF'
+        #!/usr/bin/env bash
+        # Run natively on the ARM64 Actions runner. Does NOT access or partition SD/eMMC.
+        set -euo pipefail
+        [ "$(id -u)" = 0 ] || { echo 'Run with sudo'; exit 1; }
+        [ "$(uname -m)" = aarch64 ] || { echo 'Native ARM64 runner required'; exit 1; }
+        OUT="${1:?output directory}"
+        mkdir -p "$OUT"
+        OUT=$(realpath "$OUT")
+        ROOT="$OUT/rootfs"
+        ART="$OUT/artifacts"
+        mkdir -p "$ROOT" "$ART" "$OUT/keys"
+        [ ! -e "$ROOT/etc/debian_version" ] || { echo 'Use an empty output directory'; exit 1; }
+        # Bootstrap official Debian 13 archive keys through HTTPS; no --no-check-gpg.
+        for name in archive-key-13 archive-key-13-security release-13; do
+         curl --proto '=https' --tlsv1.2 -fL --retry 4 "https://ftp-master.debian.org/keys/$name.asc" -o "$OUT/keys/$name.asc"
+        done
+        cat "$OUT"/keys/*.asc | gpg --batch --yes --dearmor > "$OUT/debian13-archive.gpg"
+        gpg --batch --no-default-keyring --keyring "$OUT/debian13-archive.gpg" --with-fingerprint --list-keys > "$ART/BOOTSTRAP-KEYS.txt"
+        debootstrap --arch=arm64 --variant=minbase --include=ca-certificates \
+         --keyring="$OUT/debian13-archive.gpg" trixie "$ROOT" https://deb.debian.org/debian
+
+        cleanup() {
+         for p in dev/pts dev sys proc; do
+          if mountpoint -q "$ROOT/$p"; then umount -R "$ROOT/$p" || true; fi
+         done
+        }
+        trap cleanup EXIT
+        cat > "$ROOT/usr/sbin/policy-rc.d" <<'EOF'
+        #!/bin/sh
+        exit 101
+        EOF
+        chmod 755 "$ROOT/usr/sbin/policy-rc.d"
+        cat > "$ROOT/etc/apt/sources.list" <<'EOF'
+        deb https://deb.debian.org/debian trixie main non-free-firmware
+        deb https://deb.debian.org/debian trixie-updates main non-free-firmware
+        deb https://security.debian.org/debian-security trixie-security main non-free-firmware
+        EOF
+        mount -t proc proc "$ROOT/proc"
+        mount -t sysfs -o ro sysfs "$ROOT/sys"
+        mount --rbind /dev "$ROOT/dev"
+        mount --make-rslave "$ROOT/dev"
+        # Temporary build DNS. Replaced with systemd-resolved symlink before packaging.
+        cp -L /etc/resolv.conf "$ROOT/etc/resolv.conf"
+        chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive /bin/bash -eux <<'CHROOT'
+        apt-get update
+        apt-get install -y --no-install-recommends \
+         systemd-sysv systemd-resolved systemd-timesyncd udev dbus \
+         openssh-server sudo locales tzdata ca-certificates \
+         iproute2 iputils-ping curl wget ethtool procps psmisc kmod \
+         util-linux e2fsprogs dosfstools fdisk parted mmc-utils usbutils \
+         less nano vim-tiny jq tar xz-utils zstd bash-completion \
+         debian-archive-keyring
+        printf 'en_US.UTF-8 UTF-8\nru_RU.UTF-8 UTF-8\n' > /etc/locale.gen
+        locale-gen
+        printf 'LANG=C.UTF-8\n' > /etc/default/locale
+        ln -sf /usr/share/zoneinfo/Asia/Novosibirsk /etc/localtime
+        echo Asia/Novosibirsk > /etc/timezone
+        useradd --create-home --shell /bin/bash --groups sudo qwer
+        passwd -l root
+        passwd -l qwer
+        apt-get clean
+        CHROOT
+
+        cat > "$ROOT/etc/hostname" <<'EOF'
+        mv310-debian
+        EOF
+        cat > "$ROOT/etc/hosts" <<'EOF'
+        127.0.0.1 localhost
+        127.0.1.1 mv310-debian
+        ::1 localhost ip6-localhost ip6-loopback
+        EOF
+        cat > "$ROOT/etc/fstab" <<'EOF'
+        # The boot initramfs must resolve LABEL=HISDROOT and switch_root to it.
+        LABEL=HISDROOT / ext4 defaults,noatime 0 1
+        EOF
+        mkdir -p "$ROOT/etc/systemd/network" "$ROOT/etc/ssh/sshd_config.d" \
+         "$ROOT/etc/systemd/system/serial-getty@ttyAMA0.service.d"
+        cat > "$ROOT/etc/systemd/network/20-wired.network" <<'EOF'
+        [Match]
+        Name=eth* en*
+        [Network]
+        DHCP=yes
+        IPv6AcceptRA=yes
+        EOF
+        cat > "$ROOT/etc/ssh/sshd_config.d/10-mv310.conf" <<'EOF'
+        PermitRootLogin no
+        PasswordAuthentication no
+        KbdInteractiveAuthentication no
+        PubkeyAuthentication yes
+        EOF
+        # UART physical-access bring-up only. No universal/default password.
+        cat > "$ROOT/etc/systemd/system/serial-getty@ttyAMA0.service.d/autologin.conf" <<'EOF'
+        [Service]
+        ExecStart=
+        ExecStart=-/sbin/agetty --autologin qwer --noclear %I $TERM
+        EOF
+        cat > "$ROOT/etc/sudoers.d/90-qwer-bringup" <<'EOF'
+        # Bring-up UART access. Harden after choosing your own password/access policy.
+        qwer ALL=(ALL:ALL) NOPASSWD: ALL
+        EOF
+        chmod 440 "$ROOT/etc/sudoers.d/90-qwer-bringup"
+        chroot "$ROOT" visudo -cf /etc/sudoers
+        if [ -n "${SSH_PUBLIC_KEY:-}" ]; then
+         printf '%s\n' "$SSH_PUBLIC_KEY" > "$OUT/ssh-public-key"
+         # One OpenSSH public key, not a private key or shell fragment.
+         [ "$(wc -l < "$OUT/ssh-public-key")" -eq 1 ]
+         ssh-keygen -l -f "$OUT/ssh-public-key" >/dev/null
+         install -d -m 700 -o 1000 -g 1000 "$ROOT/home/qwer/.ssh"
+         install -m 600 -o 1000 -g 1000 "$OUT/ssh-public-key" "$ROOT/home/qwer/.ssh/authorized_keys"
+        fi
+        # Fresh host identity is generated on the actual device, never shared in image.
+        rm -f "$ROOT"/etc/ssh/ssh_host_* "$ROOT/var/lib/dbus/machine-id"
+        : > "$ROOT/etc/machine-id"
+        ln -s /etc/machine-id "$ROOT/var/lib/dbus/machine-id"
+        cat > "$ROOT/etc/systemd/system/mv310-ssh-hostkeys.service" <<'EOF'
+        [Unit]
+        Description=Generate this device's SSH host keys
+        Before=ssh.service ssh.socket
+        [Service]
+        Type=oneshot
+        ExecStart=/usr/bin/ssh-keygen -A
+        RemainAfterExit=yes
+        [Install]
+        WantedBy=multi-user.target
+        EOF
+        mkdir -p "$ROOT/etc/systemd/system/ssh.service.d"
+        cat > "$ROOT/etc/systemd/system/ssh.service.d/hostkeys.conf" <<'EOF'
+        [Unit]
+        Requires=mv310-ssh-hostkeys.service
+        After=mv310-ssh-hostkeys.service
+        EOF
+        systemctl --root="$ROOT" enable systemd-networkd.service systemd-resolved.service \
+         systemd-timesyncd.service ssh.service serial-getty@ttyAMA0.service mv310-ssh-hostkeys.service
+        systemctl --root="$ROOT" set-default multi-user.target
+        rm -f "$ROOT/etc/resolv.conf"
+        ln -s /run/systemd/resolve/stub-resolv.conf "$ROOT/etc/resolv.conf"
+        rm -f "$ROOT/usr/sbin/policy-rc.d"
+        # Preserve package manifest and architecture/identity checks with the artifact.
+        chroot "$ROOT" dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\n' > "$ART/PACKAGES.tsv"
+        [ "$(chroot "$ROOT" dpkg --print-architecture)" = arm64 ]
+        chroot "$ROOT" /bin/bash -c 'echo DEBIAN_ARM64_ROOTFS_OK; cat /etc/os-release; /sbin/init --version; /usr/sbin/sshd -V' > "$ART/ROOTFS-VALIDATION.txt" 2>&1
+        cp "$ROOT/etc/fstab" "$ART/fstab"
+        # All mounts must be gone before creating the archive.
+        cleanup
+        if findmnt -rn -o TARGET | grep -F "$ROOT/"; then echo 'Refusing to archive live mounts';exit 1;fi
+        find "$ROOT/var/log" -type f -exec truncate -s 0 {} +
+        rm -rf "$ROOT/var/lib/apt/lists/"*
+        tar --numeric-owner --xattrs --acls -C "$ROOT" -I 'zstd -T0 -10' -cf "$ART/debian13-arm64-hisdroot.tar.zst" .
+        (cd "$ART"; sha256sum debian13-arm64-hisdroot.tar.zst > SHA256SUMS)
+        cat > "$ART/READ-ME-FIRST.txt" <<'EOF'
+        Debian 13 trixie ARM64 root filesystem for MV310 development.
+        This artifact is NOT a bootable disk image. It contains no board kernel, FIP,
+        BL31, bootloader, kernel modules or MMC/Ethernet driver enablement.
+        The currently tested tiny ARM64 RAM kernel cannot boot this rootfs:
+        it still lacks MMC/ext4 support and many systemd-required options.
+        Do not erase the current SD until a compatible kernel/boot path is ready.
+        Target rootfs partition label: HISDROOT (not bound to UUID).
+        UART ttyAMA0: auto-login as qwer; passwordless sudo, physical-access bring-up.
+        root and qwer passwords locked; no default password. SSH is keys-only.
+        SSH works only if a key was supplied AND a working kernel Ethernet driver exists.
+        After bring-up: sudo passwd qwer; then remove UART autologin and restrict sudo.
+        All hardware testing/boot delivery stays RAM-only. Keep eMMC rescue unchanged.
+        EOF
+        cat "$ART/ROOTFS-VALIDATION.txt"
+        echo "ROOTFS_ARCHIVE_CREATED: $ART/debian13-arm64-hisdroot.tar.zst"
+        MV310_ROOTFS_EOF
+        sudo --preserve-env=SSH_PUBLIC_KEY bash build-rootfs.sh "$RUNNER_TEMP/mv310-debian-arm64"
+    - name: Upload rootfs archive and validation reports
+      uses: actions/upload-artifact@v4
+      with:
+        name: mv310-debian13-arm64-rootfs
+        path: ${{ runner.temp }}/mv310-debian-arm64/artifacts/
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 14
