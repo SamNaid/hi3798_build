@@ -1,0 +1,223 @@
+name: MV310 ARM64 interactive RAM shell - single CPU
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+    - name: Checkout pinned firmware sources
+      uses: actions/checkout@v4
+      with:
+        repository: chenmiaoming/HiSTBLinuxV100R005C00SPC070-HG680-KA
+        ref: c9e4a80647652f21e0559a07c9a2749b4a7a78ca
+        persist-credentials: false
+        sparse-checkout: |
+          scripts/hg680ka
+          tools/hg680ka
+          tools/linux/toolchains/aarch64-histbv100-linux
+          source/kernel/arm-trusted-firmware
+    - name: Install build dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends bc bison build-essential curl device-tree-compiler flex gcc-aarch64-linux-gnu libc6-dev-arm64-cross libelf-dev libssl-dev python3 qemu-user-static u-boot-tools xz-utils bzip2
+    - name: Build RAM-only kernel, initramfs and FIP
+      shell: bash
+      run: "set -euo pipefail\ncat > irqregs.c <<'MV310_EOF'\n// Experimental Group1 enable test for the exact observed board/register\
+        \ state. Never read GICC_IAR/AIAR (acknowledges IRQs).\n#include <linux/init.h>\n#include <linux/kernel.h>\n#include\
+        \ <linux/io.h>\n#include <linux/of.h>\n#include <linux/irqflags.h>\n#include <linux/kobject.h>\n#include <linux/sysfs.h>\n\
+        #include <asm/sysreg.h>\nstatic void __iomem *diag_d, *diag_c;\nstatic ssize_t mv310_irqregs_show(struct kobject *k,\
+        \ struct kobj_attribute *a, char *buf)\n{\n    ssize_t n=0;\n    if (!diag_d || !diag_c) return -ENODEV;\n#define\
+        \ LINE(...) do { n += sysfs_emit_at(buf,n,__VA_ARGS__); } while (0)\n#define DREG(name,off) LINE(\"GICD_%s=%08x\\\
+        n\",name,readl_relaxed(diag_d+(off)))\n#define CREG(name,off) LINE(\"GICC_%s=%08x\\n\",name,readl_relaxed(diag_c+(off)))\n\
+        \    LINE(\"READ_ONLY_NS_EL1_SNAPSHOT\\n\");\n    LINE(\"DAIF=%016llx ISR_EL1=%016llx\\n\",(unsigned long long)read_sysreg(daif),(unsigned\
+        \ long long)read_sysreg(isr_el1));\n    LINE(\"CNTP_CTL=%016llx CNTP_CVAL=%016llx\\n\",(unsigned long long)read_sysreg(cntp_ctl_el0),(unsigned\
+        \ long long)read_sysreg(cntp_cval_el0));\n    LINE(\"CNTV_CTL=%016llx CNTV_CVAL=%016llx\\n\",(unsigned long long)read_sysreg(cntv_ctl_el0),(unsigned\
+        \ long long)read_sysreg(cntv_cval_el0));\n    LINE(\"CNTPCT=%016llx CNTVCT=%016llx CNTFRQ=%llu\\n\",(unsigned long\
+        \ long)read_sysreg(cntpct_el0),(unsigned long long)read_sysreg(cntvct_el0),(unsigned long long)read_sysreg(cntfrq_el0));\n\
+        \    DREG(\"CTLR\",0x000);DREG(\"TYPER\",0x004);DREG(\"IIDR\",0x008);\n    DREG(\"IGROUPR0\",0x080);DREG(\"IGROUPR2\"\
+        ,0x088);\n    DREG(\"ISENABLER0\",0x100);DREG(\"ISENABLER2\",0x108);\n    DREG(\"ISPENDR0\",0x200);DREG(\"ISPENDR2\"\
+        ,0x208);\n    DREG(\"ISACTIVER0\",0x300);DREG(\"ISACTIVER2\",0x308);\n    DREG(\"IPRIORITYR28\",0x41c);DREG(\"IPRIORITYR80\"\
+        ,0x450);\n    DREG(\"ITARGETSR80\",0x850);\n    CREG(\"CTLR\",0x000);CREG(\"PMR\",0x004);CREG(\"BPR\",0x008);\n  \
+        \  CREG(\"RPR\",0x014);CREG(\"HPPIR\",0x018);CREG(\"IIDR\",0x0fc);\n    return n;\n}\nstatic struct kobj_attribute\
+        \ mv310_irqregs_attr=__ATTR_RO(mv310_irqregs);\nstatic int __init mv310_irqregs_init(void)\n{\n    int ret;\n    u32\
+        \ dctl,cctl,grp0,grp2,after_d,after_c;\n    unsigned long flags;\n    if (!of_machine_is_compatible(\"hisilicon,hi3798mv310\"\
+        )) return 0;\n    diag_d=ioremap(0xf1001000,0x1000);diag_c=ioremap(0xf1002000,0x1000);\n    if(!diag_d || !diag_c)\
+        \ return -ENOMEM;\n    dctl=readl(diag_d);cctl=readl(diag_c);\n    grp0=readl(diag_d+0x80);grp2=readl(diag_d+0x88);\n\
+        \    pr_notice(\"G1TEST: BEFORE D_CTLR=%08x C_CTLR=%08x GROUP0=%08x GROUP2=%08x\\n\",dctl,cctl,grp0,grp2);\n    /*\
+        \ Match the exact IRQREGS snapshot. Do not apply this on unrelated GICs.\n     * No group assignments, priorities,\
+        \ targets, pending or active bits changed.\n     * In the Secure register view, CPU CTLR bit1 enables Group1 and bit2\n\
+        \     * (AckCtl) permits its acknowledgement through the existing IAR/EOIR path.\n     * Keep the existing EOI mode\
+        \ and bypass configuration unchanged.\n     */\n    if(dctl==0x1 && cctl==0x3e1 && grp0==0xfe00ffff && grp2==0xfeffffff\
+        \ &&\n       readl(diag_d+8)==0x0200143b && readl(diag_c+0xfc)==0x0202143b){\n        pr_notice(\"G1TEST: APPLY Group1\
+        \ enable + AckCtl; RAM experiment only\\n\");\n        local_irq_save(flags);\n        writel(cctl|0x6,diag_c);\n\
+        \        after_c=readl(diag_c);\n        if((after_c&0x6)==0x6){\n            writel(dctl|0x2,diag_d);\n         \
+        \   after_d=readl(diag_d);\n        }else{\n            writel(cctl,diag_c);\n            after_c=readl(diag_c);after_d=readl(diag_d);\n\
+        \        }\n        /* Snapshot before unmasking IRQs, so a failure is still locatable. */\n        pr_notice(\"G1TEST:\
+        \ READBACK D_CTLR=%08x C_CTLR=%08x; restoring local IRQ state\\n\",after_d,after_c);\n        local_irq_restore(flags);\n\
+        \        pr_notice(\"G1TEST: LOCAL_IRQ_RESTORE_RETURNED\\n\");\n    }else{\n        pr_notice(\"G1TEST: SKIPPED unexpected\
+        \ controller/register state\\n\");\n    }\n    ret=sysfs_create_file(kernel_kobj,&mv310_irqregs_attr.attr);\n    pr_notice(\"\
+        IRQREGS: read-only sysfs registration rc=%d\\n\",ret);\n    return ret;\n}\nlate_initcall(mv310_irqregs_init);\nMV310_EOF\n\
+        cat > patch-kernel-trace.py <<'MV310_EOF'\nfrom pathlib import Path\nimport sys\np=Path(sys.argv[1]);s=p.read_text()\n\
+        needle='\\t\\tret = run_init_process(ramdisk_execute_command);'\nassert s.count(needle)==1\ns=s.replace(needle,'\\\
+        t\\tpr_notice(\"RAMSHELL: EXEC_RDINIT %s\\\\n\", ramdisk_execute_command);\\n'+needle)\np.write_text(s)\nMV310_EOF\n\
+        cat > patch-linux-ram.py <<'MV310_EOF'\nfrom pathlib import Path\np=Path('source/kernel/arm-trusted-firmware/plat/hisilicon/hi3798mv310/hisi_bl31_setup.c')\n\
+        s=p.read_text()\nanchor='void bl31_plat_arch_setup(void)'\nassert s.count(anchor)==1\ns=s.replace(anchor,'static uint32_t\
+        \ mv310_read_be32(uintptr_t address)\\n{\\n    const unsigned char *p = (const unsigned char *)address;\\n    return\
+        \ ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |\\n           ((uint32_t)p[2] << 8) | (uint32_t)p[3];\\n}\\n\\\
+        n'+anchor)\na=s.index('\\t/*\\n\\t * Factory Fastboot passes arg2')\nb=s.index('\\n\\tINFO(\"Move bl33',a)\ns=s[:a]+'\
+        \    /* This U-Boot leaves arg0=0. Recover the DTB from the checked legacy\\n     * header immediately before BL33\
+        \ data; never copy from physical zero.\\n     * This is a bounded RAM-only test, not a general-purpose FIP parser.\
+        \ */\\n    if ((bl33_src < 0x01000040UL) || (bl33_src >= 0x10000000UL) ||\\n        (vendor_bl33_size < 44) || (vendor_bl33_size\
+        \ > 0x01000000UL) ||\\n        ((bl33_src + vendor_bl33_size) > 0x10000000UL) ||\\n        (atags_end != 0x00010100UL)\
+        \ || (bl33_dst != 0x00080000UL)) {\\n        ERROR(\"FDT_FIX: invalid source/destination bounds\\\\n\");\\n      \
+        \  panic();\\n    }\\n    if (mv310_read_be32(bl33_src - 64) != 0x27051956U) {\\n        ERROR(\"FDT_FIX: missing\
+        \ legacy uImage header\\\\n\");\\n        panic();\\n    }\\n    bl33_size = mv310_read_be32(bl33_src - 64 + 12);\\\
+        n    if ((bl33_size < 4) || (bl33_size > vendor_bl33_size - 40)) {\\n        ERROR(\"FDT_FIX: invalid BL33 payload\
+        \ length\\\\n\");\\n        panic();\\n    }\\n    fdt = bl33_src + bl33_size;\\n    if ((fdt & 7) || (mv310_read_be32(fdt)\
+        \ != 0xd00dfeedU)) {\\n        ERROR(\"FDT_FIX: bad or unaligned FDT header\\\\n\");\\n        panic();\\n    }\\\
+        n    dtb_size = mv310_read_be32(fdt + 4);\\n    if ((dtb_size < 40) || (dtb_size > vendor_bl33_size - bl33_size) ||\\\
+        n        (dtb_size > fdt_max_size) || (dtb_size > 0x00020000UL) ||\\n        (mv310_read_be32(fdt + 8) >= dtb_size)\
+        \ ||\\n        (mv310_read_be32(fdt + 12) >= dtb_size) ||\\n        (mv310_read_be32(fdt + 16) >= dtb_size) ||\\n\
+        \        (mv310_read_be32(fdt + 20) != 17) ||\\n        (mv310_read_be32(fdt + 24) > 17)) {\\n        ERROR(\"FDT_FIX:\
+        \ invalid FDT size/offsets/version\\\\n\");\\n        panic();\\n    }\\n    INFO(\"FDT_RECOVERED_FROM_UIMAGE: src=0x%lx\
+        \ size=%lu Bytes\\\\n\",\\n         fdt, (unsigned long)dtb_size);\\n'+s[b:]\nneedle='\\tmemmove((void *)atags_end,\
+        \ (const void *)fdt, dtb_size);'\nassert s.count(needle)==1\ns=s.replace(needle,needle+'\\n    if (memcmp((const void\
+        \ *)atags_end, (const void *)fdt, (size_t)dtb_size) != 0) {\\n        ERROR(\"FDT_FIX: relocated DTB differs from\
+        \ source\\\\n\");\\n        panic();\\n    }\\n    INFO(\"FDT_COPY_VERIFIED\\\\n\");\\n')\np.write_text(s)\np=Path('tools/hg680ka/arm64-smoke/start.S')\n\
+        s=p.read_text()\nneedle='        adr     x0, psci_version_prefix'\nassert s.count(needle)==1\ns=s.replace(needle,'\
+        \        /* Check the actual relocated FDT and entry ABI, not just BL31 logs. */\\n        movz    x0, #0x0100\\n\
+        \        movk    x0, #0x0001, lsl #16\\n        cmp     x23, x0\\n        b.ne    fdt_bad\\n        tst     x23, #7\\\
+        n        b.ne    fdt_bad\\n        orr     x0, x24, x25\\n        orr     x0, x0, x26\\n        cbnz    x0, fdt_bad\\\
+        n        ldr     w0, [x23]\\n        rev     w0, w0\\n        movz    w1, #0xfeed\\n        movk    w1, #0xd00d, lsl\
+        \ #16\\n        cmp     w0, w1\\n        b.ne    fdt_bad\\n        ldr     w27, [x23, #4]\\n        rev     w27, w27\\\
+        n        cmp     w27, #40\\n        b.lo    fdt_bad\\n        movz    w1, #2, lsl #16\\n        cmp     w27, w1\\\
+        n        b.hi    fdt_bad\\n        ldr     w0, [x23, #20]\\n        rev     w0, w0\\n        cmp     w0, #17\\n  \
+        \      b.ne    fdt_bad\\n        adr     x0, fdt_ok_text\\n        bl      puts\\n        mov     x0, x27\\n     \
+        \   bl      put_hex64\\n        adr     x0, newline\\n        bl      puts\\n        b       fdt_checked\\nfdt_bad:\\\
+        n        adr     x0, fdt_bad_text\\n        bl      puts\\nfdt_bad_wait:\\n        wfi\\n        b       fdt_bad_wait\\\
+        nfdt_checked:\\n'+needle)\ns=s.replace(\"psci_version_prefix:\\n\",'fdt_ok_text:\\n        .asciz \"FDT_HEADER_OK:\
+        \ totalsize=0x\"\\nfdt_bad_text:\\n        .asciz \"FDT_HEADER_BAD: stopping before CPU_ON.\\\\r\\\\n\"\\n'+\"psci_version_prefix:\\\
+        n\")\ns+='\\n.balign 8, 0\\n'\np.write_text(s)\nprint('PATCH_APPLIED: bounded DTB recovery + ARM64 header check')\n\
+        \np=Path('source/kernel/arm-trusted-firmware/plat/hisilicon/hi3798mv310/hisi_bl31_setup.c')\ns=p.read_text()\nassert\
+        \ s.count('(bl33_dst != 0x00080000UL)')==1\ns=s.replace('(bl33_dst != 0x00080000UL)', '(bl33_dst != 0x00200000UL)')\n\
+        p.write_text(s)\n\np=Path('source/kernel/arm-trusted-firmware/plat/hisilicon/hi3798mv310/hisi_bl31_setup.c')\ns=p.read_text()\n\
+        needle='\\tarm_gic_setup();'\nassert s.count(needle)==1\ns=s.replace(needle,needle+'\\n    INFO(\"IRQREGS_EL3: GICD_CTLR=%x\
+        \ GROUP0=%x GROUP2=%x\\\\n\",\\n         mmio_read_32(0xf1001000UL), mmio_read_32(0xf1001080UL), mmio_read_32(0xf1001088UL));\\\
+        n    INFO(\"IRQREGS_EL3: GICC_CTLR=%x PMR=%x SCR=%lx\\\\n\",\\n         mmio_read_32(0xf1002000UL), mmio_read_32(0xf1002004UL),\
+        \ read_scr_el3());\\n')\np.write_text(s)\nMV310_EOF\ncat > build-busybox.sh <<'MV310_EOF'\n#!/usr/bin/env bash\nset\
+        \ -euo pipefail\nOUT=\"${1:?output directory}\"\nBBSHA=b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314\n\
+        curl --http1.1 -fL --retry 5 --retry-all-errors https://busybox.net/downloads/busybox-1.36.1.tar.bz2 -o \"$OUT/busybox.tar.bz2\"\
+        \nprintf '%s  %s\\n' \"$BBSHA\" \"$OUT/busybox.tar.bz2\" | sha256sum -c -\ntar -xf \"$OUT/busybox.tar.bz2\" -C \"\
+        $OUT\"\nBB=\"$OUT/busybox-1.36.1\"\nmake -C \"$BB\" CROSS_COMPILE=aarch64-linux-gnu- allnoconfig\npython3 - \"$BB/.config\"\
+        \ <<'PY'\nfrom pathlib import Path\nimport sys\np=Path(sys.argv[1]);s=p.read_text()\nkeys='''STATIC BUSYBOX LFS LONG_OPTS\
+        \ SHOW_USAGE FEATURE_VERBOSE_USAGE FEATURE_DEVPTS FEATURE_SYSLOG\nASH SH_IS_ASH ASH_JOB_CONTROL ASH_ALIAS ASH_ECHO\
+        \ ASH_PRINTF ASH_TEST ASH_GETOPTS ASH_CMDCMD\nASH_BASH_COMPAT ASH_OPTIMIZE_FOR_SIZE FEATURE_SH_MATH FEATURE_SH_MATH_64\n\
+        FEATURE_EDITING FEATURE_EDITING_HISTORY FEATURE_TAB_COMPLETION FEATURE_USERNAME_COMPLETION\nINIT FEATURE_USE_INITTAB\
+        \ FEATURE_KILL_REMOVED LOGIN_SCRIPTS\nCAT ECHO PRINTF TEST TEST1 TEST2 TRUE FALSE UNAME UNAME_OSNAME HOSTNAME\nLS\
+        \ FEATURE_LS_FILETYPES FEATURE_LS_LONG FEATURE_LS_RECURSIVE FEATURE_LS_SORTFILES\nPWD READLINK FEATURE_READLINK_FOLLOW\
+        \ HEAD TAIL FEATURE_FANCY_HEAD FEATURE_FANCY_TAIL\nWC GREP EGREP FGREP FEATURE_GREP_CONTEXT SED CUT TR AWK FIND FEATURE_FIND_TYPE\
+        \ FEATURE_FIND_NAME\nSLEEP FEATURE_FANCY_SLEEP DATE UPTIME FREE PS FEATURE_PS_WIDE\nDMESG FEATURE_DMESG_PRETTY STTY\
+        \ MOUNT UMOUNT MKDIR TOUCH CP MV RM LN ENV CLEAR\n'''.split()\nfor key in keys:\n    old=f'# CONFIG_{key} is not set'\n\
+        \    if old in s:s=s.replace(old,f'CONFIG_{key}=y')\n    elif f'CONFIG_{key}=y' not in s:print('Optional BusyBox symbol\
+        \ not present:',key)\np.write_text(s)\nPY\n# Resolve dependencies with explicit defaults and no interactive prompts.\n\
+        yes '' | make -C \"$BB\" CROSS_COMPILE=aarch64-linux-gnu- oldconfig >/dev/null || test \"${PIPESTATUS[1]}\" = 0\n\
+        for key in STATIC ASH SH_IS_ASH INIT FEATURE_USE_INITTAB MOUNT CAT UNAME STTY; do\n grep -qx \"CONFIG_${key}=y\" \"\
+        $BB/.config\"\ndone\nmake -C \"$BB\" CROSS_COMPILE=aarch64-linux-gnu- -j\"$(nproc)\" busybox\ncp \"$BB/busybox\" \"\
+        $OUT/busybox\"\ncp \"$BB/.config\" \"$OUT/artifacts/busybox.config\"\npython3 - \"$OUT\" <<'PY'\nfrom pathlib import\
+        \ Path\nimport stat,sys\nout=Path(sys.argv[1]);archive=bytearray();ino=0\n\ndef add(name,mode,data=b'',major=0,minor=0):\n\
+        \    global ino\n    ino+=1;name=name.encode()+b'\\0'\n    fields=[ino,mode,0,0,2 if stat.S_ISDIR(mode) else 1,0,len(data),0,0,major,minor,len(name),0]\n\
+        \    archive.extend(b'070701'+''.join(f'{v:08x}' for v in fields).encode()+name)\n    archive.extend(bytes((-len(archive))%4));archive.extend(data);archive.extend(bytes((-len(archive))%4))\n\
+        for name in ['bin','sbin','dev','proc','sys','etc','etc/init.d','tmp','root']:\n    add(name,stat.S_IFDIR|(0o1777\
+        \ if name=='tmp' else 0o755))\nfor name,major,minor in [('console',5,1),('null',1,3),('kmsg',1,11)]:\n    add('dev/'+name,stat.S_IFCHR|0o600,major=major,minor=minor)\n\
+        add('bin/busybox',stat.S_IFREG|0o755,(out/'busybox').read_bytes())\n# Install links only for applets selected in the\
+        \ actual BusyBox config.\nimport subprocess\napplets=subprocess.check_output(['qemu-aarch64-static',str(out/'busybox'),'--list'],text=True).splitlines()\n\
+        for name in applets:\n    if name=='busybox':continue\n    add('bin/'+name,stat.S_IFLNK|0o777,b'busybox')\nassert\
+        \ all(x in applets for x in ['sh','init','mount','uname','cat','sleep','stty'])\nadd('init',stat.S_IFLNK|0o777,b'bin/busybox')\n\
+        add('etc/inittab',stat.S_IFREG|0o644,b'::sysinit:/etc/init.d/rcS\\nttyAMA0::respawn:-/bin/sh\\n')\nrc=b'''#!/bin/sh\n\
+        export PATH=/bin\nmount -t devtmpfs devtmpfs /dev\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmkdir -p /tmp\
+        \ /root\nhostname mv310-ram64\necho\necho 'MV310_RAM_SHELL_READY - single CPU, 128 MiB, RAM-only'\nuname -a\necho\
+        \ 'No storage or network drivers. Changes to this filesystem are lost on reboot.'\necho 'Try: uname -m ; cat /proc/interrupts\
+        \ ; sleep 2 ; cat /proc/cpuinfo'\necho\n'''\nadd('etc/init.d/rcS',stat.S_IFREG|0o755,rc)\nadd('etc/profile',stat.S_IFREG|0o644,b\"\
+        export PATH=/bin\\nexport HOME=/root\\nexport TERM=vt100\\nexport PS1='ram64# '\\ncd /root\\n\")\nadd('TRAILER!!!',0)\n\
+        (out/'initramfs.cpio').write_bytes(archive)\nprint('BUSYBOX_INITRAMFS_OK:',len(archive),'bytes,',len(applets),'applets')\n\
+        PY\nMV310_EOF\ncat > linux-ram.dts <<'MV310_EOF'\n/dts-v1/;\n\n/ {\n\tmodel = \"Hi3798MV310 experimental RAM-only\
+        \ diagnostic\";\n\tcompatible = \"hisilicon,hi3798mv310\";\n\n\t#address-cells = <2>;\n\t#size-cells = <2>;\n\tinterrupt-parent\
+        \ = <&gic>;\n\n\taliases {\n\t\tserial0 = &uart0;\n\t};\n\n\tchosen {\n\t\tstdout-path = \"serial0:115200n8\";\n\t\
+        \tbootargs = \"earlycon=pl011,0xf8b00000 console=ttyAMA0,115200n8 ignore_loglevel loglevel=8 panic=0 maxcpus=1 mem=128M\
+        \ rdinit=/init printk.devkmsg=on\";\n\t};\n\n\tmemory@0 {\n\t\tdevice_type = \"memory\";\n\t\treg = <0x0 0x00000000\
+        \ 0x0 0x40000000>;\n\t};\n\n\t/*\n\t * BL31 remains resident here after the factory Fastboot -> TF-A handoff.\n\t\
+        \ * Linux must never allocate or map this RAM as ordinary memory because\n\t * PSCI/SMC continues executing from it\
+        \ after the kernel starts.\n\t */\n\treserved-memory {\n\t\t#address-cells = <2>;\n\t\t#size-cells = <2>;\n\t\tranges;\n\
+        \n\t\tbl31@8020000 {\n\t\t\treg = <0x0 0x08020000 0x0 0x00020000>;\n\t\t\tno-map;\n\t\t};\n\t};\n\n\tpsci {\n\t\t\
+        compatible = \"arm,psci-0.2\";\n\t\tmethod = \"smc\";\n\t};\n\n\tcpus {\n\t\t#address-cells = <2>;\n\t\t#size-cells\
+        \ = <0>;\n\n\t\tcpu@0 {\n\t\t\tdevice_type = \"cpu\";\n\t\t\tcompatible = \"arm,cortex-a53\";\n\t\t\treg = <0x0 0x0>;\n\
+        \t\t\tenable-method = \"psci\";\n\t\t};\n\n\t\tcpu@1 {\n\t\t\tdevice_type = \"cpu\";\n\t\t\tcompatible = \"arm,cortex-a53\"\
+        ;\n\t\t\treg = <0x0 0x1>;\n\t\t\tenable-method = \"psci\";\n\t\t};\n\n\t\tcpu@2 {\n\t\t\tdevice_type = \"cpu\";\n\t\
+        \t\tcompatible = \"arm,cortex-a53\";\n\t\t\treg = <0x0 0x2>;\n\t\t\tenable-method = \"psci\";\n\t\t};\n\n\t\tcpu@3\
+        \ {\n\t\t\tdevice_type = \"cpu\";\n\t\t\tcompatible = \"arm,cortex-a53\";\n\t\t\treg = <0x0 0x3>;\n\t\t\tenable-method\
+        \ = \"psci\";\n\t\t};\n\t};\n\n\t/* Hi3798MV310 exposes the same GICv2 base layout as the related CV200. */\n\tgic:\
+        \ interrupt-controller@f1001000 {\n\t\tcompatible = \"arm,gic-400\";\n\t\treg = <0x0 0xf1001000 0x0 0x1000>,\n\t\t\
+        \      <0x0 0xf1002000 0x0 0x2000>,\n\t\t      <0x0 0xf1004000 0x0 0x2000>,\n\t\t      <0x0 0xf1006000 0x0 0x2000>;\n\
+        \t\tinterrupts = <1 9 0xf04>;\n\t\t#address-cells = <0>;\n\t\t#interrupt-cells = <3>;\n\t\tinterrupt-controller;\n\
+        \t};\n\n\t/*\n\t * ARM architected timer PPI order: secure physical, non-secure physical,\n\t * virtual, hypervisor.\
+        \ 24 MHz matches the MV310 boot/TF-A counter setup.\n\t */\n\ttimer {\n\t\tcompatible = \"arm,armv8-timer\";\n\t\t\
+        interrupts = <1 13 0xf08>,\n\t\t\t     <1 14 0xf08>,\n\t\t\t     <1 11 0xf08>,\n\t\t\t     <1 10 0xf08>;\n\t\tclock-frequency\
+        \ = <24000000>;\n\t};\n\n\tuart_clk: uart-clock {\n\t\tcompatible = \"fixed-clock\";\n\t\t#clock-cells = <0>;\n\t\t\
+        clock-frequency = <75000000>;\n\t};\n\n\tuart0: serial@f8b00000 {\n\t\tcompatible = \"arm,pl011\", \"arm,primecell\"\
+        ;\n\t\tarm,primecell-periphid = <0x00241011>;\n\t\treg = <0x0 0xf8b00000 0x0 0x1000>;\n\t\tinterrupts = <0 49 4>;\n\
+        \t\tclocks = <&uart_clk>, <&uart_clk>;\n\t\tclock-names = \"uartclk\", \"apb_pclk\";\n\t\tstatus = \"okay\";\n\t};\n\
+        };\nMV310_EOF\ncat > build-linux-ram.sh <<'MV310_EOF'\n#!/usr/bin/env bash\nset -euo pipefail\nROOT=\"$PWD\"\nOUT=\"\
+        ${1:?output directory required}\"\nmkdir -p \"$OUT/artifacts\" \"$OUT/kernel\"\nOUT=\"$(realpath \"$OUT\")\"\nART=\"\
+        $OUT/artifacts\"\nURL=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.tar.xz\nSHA=9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b\n\
+        curl --http1.1 -fL --retry 5 --retry-all-errors \"$URL\" -o \"$OUT/linux.tar.xz\"\nprintf '%s  %s\\n' \"$SHA\" \"\
+        $OUT/linux.tar.xz\" | sha256sum -c -\ntar -xf \"$OUT/linux.tar.xz\" -C \"$OUT\"\nSRC=\"$OUT/linux-6.18\"\npython3\
+        \ patch-kernel-trace.py \"$SRC/init/main.c\"\ncp irqregs.c \"$SRC/kernel/mv310_irqregs.c\"\nprintf '\\nobj-y += mv310_irqregs.o\\\
+        n' >> \"$SRC/kernel/Makefile\"\nKOUT=\"$OUT/kernel\"\nbash build-busybox.sh \"$OUT\"\nmake -C \"$SRC\" O=\"$KOUT\"\
+        \ ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- tinyconfig\n\"$SRC/scripts/config\" --file \"$KOUT/.config\" \\\n -e\
+        \ SMP --set-val NR_CPUS 4 -e ARM_PSCI_FW -e ARM_GIC -e PRINTK -e PRINTK_TIME -e TTY \\\n -e ARM_AMBA -e SERIAL_AMBA_PL011\
+        \ -e SERIAL_AMBA_PL011_CONSOLE \\\n -e ARM64_ERRATUM_843419 -e ARM64_4K_PAGES -d ARM64_VA_BITS_52 -e ARM64_VA_BITS_48\
+        \ \\\n -e BLK_DEV_INITRD -e BINFMT_SCRIPT -e BINFMT_ELF -e DEVTMPFS -e PROC_FS -e SYSFS -e SHMEM -e TMPFS \\\n -e\
+        \ MULTIUSER -e FUTEX -e POSIX_TIMERS -e EPOLL -e SIGNALFD -e TIMERFD -e EVENTFD \\\n -e COMMON_CLK -e RD_GZIP -e INITRAMFS_COMPRESSION_GZIP\
+        \ \\\n --set-str INITRAMFS_SOURCE \"$OUT/initramfs.cpio\" \\\n -d KVM -d MODULES -d PCI -d ACPI -d NET -d BLOCK -d\
+        \ USB_SUPPORT -d MMC -d MTD\nmake -C \"$SRC\" O=\"$KOUT\" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig\n\
+        for key in SMP ARM_PSCI_FW ARM_GIC PRINTK TTY SERIAL_AMBA_PL011_CONSOLE SERIAL_EARLYCON \\\n BINFMT_ELF BLK_DEV_INITRD\
+        \ DEVTMPFS PROC_FS SYSFS TMPFS MULTIUSER COMMON_CLK; do\n grep -qx \"CONFIG_${key}=y\" \"$KOUT/.config\"\ndone\nfor\
+        \ key in NET BLOCK MMC MTD USB KVM; do\n if grep -qx \"CONFIG_${key}=y\" \"$KOUT/.config\"; then echo \"Unexpected\
+        \ enabled driver group: $key\";exit 1;fi\ndone\nmake -C \"$SRC\" O=\"$KOUT\" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-\
+        \ -j\"$(nproc)\" Image\ncp \"$KOUT/arch/arm64/boot/Image\" \"$OUT/Image.padded\"\npython3 - \"$OUT/Image.padded\"\
+        \ <<'PY'\nimport sys,struct\nfrom pathlib import Path\np=Path(sys.argv[1]);b=p.read_bytes()\nassert b[56:60]==b'ARM\\\
+        x64'\ntext_offset,image_size,flags=struct.unpack_from('<QQQ',b,8)\nassert text_offset==0, f'Unexpected Image text_offset:\
+        \ {text_offset:x}'\nassert image_size<0xe00000 and len(b)<0x800000, 'Image exceeds tested RAM layout'\np.write_bytes(b+bytes((-len(b))%8))\n\
+        print('ARM64_IMAGE_OK:',len(b),'runtime span',image_size,'flags',hex(flags))\nPY\ndtc -I dts -O dtb -o \"$ART/linux-ram.dtb\"\
+        \ linux-ram.dts\nmkimage -A arm64 -O linux -T kernel -C none -a 0x00200000 -e 0x00200000 \\\n -n 'MV310 ARM64 RAM\
+        \ shell' -d \"$OUT/Image.padded\" \"$ART/linux-ram.uImage\"\n# Reuse the proven BL31 build, with DTB recovery and\
+        \ an explicit Linux destination.\nbash scripts/hg680ka/build-arm64-atf-smoke.sh \"$OUT/atf-smoke\"\ncat \"$ART/linux-ram.uImage\"\
+        \ \"$ART/linux-ram.dtb\" > \"$OUT/bl33-linux.bin\"\n\"$OUT/atf-smoke/fip_create\" --bl31 \"$OUT/atf-smoke/artifacts/bl31.bin\"\
+        \ \\\n --bl33 \"$OUT/bl33-linux.bin\" \"$ART/mv310-linux-shell.fip\"\n\"$OUT/atf-smoke/fip_create\" --dump \"$ART/mv310-linux-shell.fip\"\
+        \ > \"$ART/FIP-DUMP.txt\"\ncp \"$KOUT/.config\" \"$ART/linux.config\"\ncp \"$KOUT/System.map\" \"$ART/System.map\"\
+        \ncp linux-ram.dts \"$ART/\"\ncp \"$OUT/atf-smoke/artifacts/bl31.elf\" \"$ART/\"\npython3 - \"$ART\" <<'PY'\nimport\
+        \ sys,struct,zlib,hashlib\nfrom pathlib import Path\np=Path(sys.argv[1]);b=(p/'mv310-linux-shell.fip').read_bytes()\n\
+        assert len(b)<0x00480000, 'FIP exceeds USB staging safety limit'\nfound=False\nfor pos in range(16,4096,40):\n uid,off,size,flags=struct.unpack_from('<16sQQQ',b,pos)\n\
+        \ if uid==bytes(16):break\n assert off+size<=len(b)\n if b[off:off+4]!=bytes.fromhex('27051956'):continue\n h=bytearray(b[off:off+64]);crc=struct.unpack_from('>I',h,4)[0];h[4:8]=bytes(4)\n\
+        \ assert zlib.crc32(h)==crc\n n=struct.unpack_from('>I',b,off+12)[0]\n assert n+64+40<=size\n assert zlib.crc32(b[off+64:off+64+n])==struct.unpack_from('>I',b,off+24)[0]\n\
+        \ assert struct.unpack_from('>II',b,off+16)==(0x200000,0x200000)\n f=off+64+n;magic,sz=struct.unpack_from('>II',b,f)\n\
+        \ assert f%8==0 and magic==0xd00dfeed and 40<=sz<=size-64-n\n assert 0x200000+n<0x1000000\n found=True\nassert found\n\
+        assert b'FDT_RECOVERED_FROM_UIMAGE' in b and b'FDT_COPY_VERIFIED' in b\ntext=f'''EXPERIMENTAL MV310 interactive BusyBox\
+        \ RAM shell. DO NOT FLASH. Includes the combined Group1/AckCtl change hardware-tested in the diagnostic build.\nSingle\
+        \ CPU: maxcpus=1. RAM limit: 128 MiB. No block, MMC, MTD, USB or network drivers.\nFile: mv310-linux-shell.fip\nSize\
+        \ decimal: {len(b)}\nSize hex: 0x{len(b):x}\nCRC32: {zlib.crc32(b):08x}\nSHA256: {hashlib.sha256(b).hexdigest()}\n\
+        Linux entry: 0x00200000; DTB destination: 0x00010100; FIP load: 0x02000000\nSource Linux: 6.18, SHA256 9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b\n\
+        TF-A source: c9e4a80647652f21e0559a07c9a2749b4a7a78ca + bounded DTB recovery patch.\nA NEW FIP-specific ARM32 guard\
+        \ is required before running this file.\n'''\n(p/'TRANSFER-INFO.txt').write_text(text);print(text)\nPY\n(cd \"$ART\"\
+        ;sha256sum mv310-linux-shell.fip linux-ram.dtb linux-ram.uImage linux.config bl31.elf > SHA256SUMS)\nMV310_EOF\npython3\
+        \ patch-linux-ram.py\nbash build-linux-ram.sh \"$RUNNER_TEMP/mv310-linux-shell\"\n"
+    - name: Upload RAM-only diagnostic
+      uses: actions/upload-artifact@v4
+      with:
+        name: mv310-arm64-linux-shell
+        path: ${{ runner.temp }}/mv310-linux-shell/artifacts/
+        if-no-files-found: error
+        compression-level: 0
